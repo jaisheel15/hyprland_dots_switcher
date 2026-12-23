@@ -1,6 +1,6 @@
 pkgbase = dotswitch
 	pkgdesc = Switch between Hyprland dotfile setups (Caelestia, end-4, ...) safely, with crash recovery
-	pkgver = 0.1.0
+	pkgver = 0.1.1
 	pkgrel = 1
 	url = https://github.com/jaisheel15/hyprland_dots_switcher
 	arch = any
@@ -15,7 +15,7 @@ pkgbase = dotswitch
 	optdepends = dconf: save and restore GTK, icon and cursor theme settings per setup
 	optdepends = libnotify: notifications from dotswitch menu
 	optdepends = fuzzel: picker for dotswitch menu (rofi, wofi, tofi, walker or bemenu also work)
-	source = dotswitch-0.1.0.tar.gz::https://github.com/jaisheel15/hyprland_dots_switcher/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = 8297be4cd82c9081385789a8e848cda1724d8055fb30a6dfbef2d56ac1679453
+	source = dotswitch-0.1.1.tar.gz::https://github.com/jaisheel15/hyprland_dots_switcher/archive/refs/tags/v0.1.1.tar.gz
+	sha256sums = 021d7f1cfb5bed96d21a8a640f6a31a40c9192cde37efa62d6336dc009bcc51c
 
 pkgname = dotswitch
