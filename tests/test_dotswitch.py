@@ -552,6 +552,19 @@ hl.exec_cmd("outside-the-start-block")
         import dotswitch.core as core
         self.assertTrue(any(a == ["sleep", "4262"] for _, a, _ in core._own_processes()), "app inside the terminal")
 
+    def test_repairing_the_active_profile_does_not_start_things_twice(self):
+        write(self.other_src / "kdeglobals", "v1\n")
+        self.store.adopt("caelestia", ["hypr"], autostart=[])
+        self.store.import_profile("other", self.other_src, ["hypr", "kdeglobals"], autostart=["sleep 4270"])
+        self.store.use("other")
+        self.assertTrue(self.wait_for(lambda: len(self.tagged("other", ["sleep", "4270"])) == 1))
+        k = self.config / "kdeglobals"
+        tmp = k.with_name("kdeglobals.new"); tmp.write_text("edited\n"); os.replace(tmp, k)
+        self.assertTrue(self.store.use("other"))  # repairs the link
+        time.sleep(1)
+        self.assertEqual(len(self.tagged("other", ["sleep", "4270"])), 1)
+        self.assertEqual(self.store.status()["kdeglobals"], "ok")
+
     def test_without_window_info_only_listed_programs_stop(self):
         self.store.adopt("caelestia", ["hypr"], autostart=["sleep 4264"])
         self.store.import_profile("other", self.other_src, ["hypr"], autostart=[])
@@ -808,6 +821,13 @@ class TestHousekeeping(FakeHome):
         where = self.store.remove("other")
         self.assertEqual(self.store.list_profiles(), ["caelestia"])
         self.assertTrue((where / "files" / "waybar" / "config.jsonc").exists())
+
+    def test_remove_takes_its_git_clone_along(self):
+        self.setup_two()
+        write(self.store.root / "sources" / "other" / "README.md", "clone\n")
+        where = self.store.remove("other")
+        self.assertFalse((self.store.root / "sources" / "other").exists())
+        self.assertTrue((where / "git-source" / "README.md").exists())
 
     def test_prune_keeps_needed_backups(self):
         self.setup_two()

@@ -331,6 +331,9 @@ class Store:
         dest = self._new_backup_dir(f"removed-{name}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         os.rename(prof.root, dest)
+        clone = self.root / "sources" / name  # its git clone (from `import NAME URL`) goes with it
+        if clone.is_dir():
+            os.rename(clone, dest / "git-source")
         return dest
 
     def backups(self) -> list[tuple[Path, int, bool]]:
@@ -635,8 +638,12 @@ class Store:
         self._set_active(name, ops)
         self._journal_clear()
 
-        if run_hooks and (switching or ops):
+        if run_hooks and (switching or current is None):
             self._enter_hooks(target, log)
+        elif run_hooks and ops:
+            # Repairing the active profile: its programs are already running; starting them again would
+            # give you two bars. Just let Hyprland pick up the fixed files.
+            self._reload_hyprland(log)
         return ops
 
     def _stop_profile_quickshells(self, prof: Profile, log: Callable[[str], None]) -> None:
@@ -675,11 +682,15 @@ class Store:
             _dconf(["load", d], input=f.read_text())
             log(f"restored {d} settings for {prof.name!r}")
 
-    def _enter_hooks(self, prof: Profile, log: Callable[[str], None]) -> None:
-        self._load_settings(prof, log)
+    @staticmethod
+    def _reload_hyprland(log: Callable[[str], None]) -> None:
         if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
             log("hyprctl reload")
             _run_hook("hyprctl reload", wait=True, log=log)
+
+    def _enter_hooks(self, prof: Profile, log: Callable[[str], None]) -> None:
+        self._load_settings(prof, log)
+        self._reload_hyprland(log)
         for cmd in prof.start:
             log(f"start hook: {cmd}")
             _launch(cmd, prof.name, log)
@@ -796,7 +807,9 @@ class Store:
                 self._journal_write()
             self._set_active(name, ops if j["kind"] == "use" else None)
             self._journal_clear()
-            if run_hooks:
+            if run_hooks and prev == name:
+                self._reload_hyprland(log)  # it was a repair of the active profile: its programs still run
+            elif run_hooks:
                 self._enter_hooks(self.get(name), log)
             return f"finished {j['kind']} of {name!r}; it is now active"
 
@@ -809,7 +822,9 @@ class Store:
             shutil.rmtree(self.profiles_dir / f".{name}.staging", ignore_errors=True)
         self._set_active(prev)
         self._journal_clear()
-        if run_hooks and prev and prev in self.list_profiles():
+        if run_hooks and prev == name:
+            self._reload_hyprland(log)
+        elif run_hooks and prev and prev in self.list_profiles():
             self._enter_hooks(self.get(prev), log)
         return f"undid interrupted {j['kind']} of {name!r}; " + (f"back on {prev!r}" if prev else "nothing is managed")
 
