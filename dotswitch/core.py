@@ -637,6 +637,8 @@ class Store:
         current = self.get(cur_name) if cur_name and cur_name in self.list_profiles() else None
         switching = current is not None and current.name != name
 
+        if run_hooks:
+            _unset_session_tag()
         if run_hooks and switching:
             self._save_settings(current, log)
             for cmd in current.stop:
@@ -1297,10 +1299,55 @@ def _ppid(pid: int) -> int:
         return 0
 
 
+def _unset_session_tag() -> None:
+    """Remove DOTSWITCH_OWNER from systemd's and D-Bus's environment for new programs, where a setup's
+    `dbus-update-activation-environment --all` may have copied it."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return
+    # systemd first: D-Bus activation goes through it where it runs. Without it, blank it in D-Bus (which
+    # can't unset); an empty tag matches no profile.
+    for cmd in (["systemctl", "--user", "unset-environment", "DOTSWITCH_OWNER"],
+                ["dbus-update-activation-environment", "DOTSWITCH_OWNER="]):
+        if shutil.which(cmd[0]):
+            try:
+                if subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0:
+                    return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def _cgroup(pid: int) -> str | None:
+    """The process's cgroup (v2) path; None if unknown or uninformative ("/", e.g. in a container)."""
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    path = line[3:].strip()
+                    return path if path not in ("", "/") else None
+    except OSError:
+        pass
+    return None
+
+
+def _compositor_cgroup() -> str | None:
+    """The cgroup of this session's Hyprland. Programs Hyprland starts (exec_cmd) stay in it, even after they
+    are reparented to systemd; programs systemd starts (XDG autostart, services) and launched apps don't."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        return None
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    try:
+        pid = int((Path(runtime) / "hypr" / sig / "hyprland.lock").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    return _cgroup(pid)
+
+
 def _stop_autostart(prof: Profile, log: Callable[[str], None]) -> None:
     tag, sid = _owner_tag(prof.name), _session_id()
     protected = _ancestors()
     windows = _window_pids()
+    compositor = _compositor_cgroup()
     entries = list(dict.fromkeys(prof.autostart + prof.start))
 
     def in_window(pid: int) -> bool:
@@ -1319,6 +1366,12 @@ def _stop_autostart(prof: Profile, log: Callable[[str], None]) -> None:
         owner = env.get("DOTSWITCH_OWNER")
         if owner != tag and not (owner is None and sid != "nosession"
                                  and env.get("HYPRLAND_INSTANCE_SIGNATURE") == sid):
+            continue
+        if compositor is not None and _cgroup(pid) != compositor:
+            # Only what Hyprland started (at login, or through dotswitch's hyprctl exec) runs in its cgroup.
+            # A program systemd or D-Bus started isn't the setup's, even with the same name (nm-applet from
+            # your XDG autostart) or with the setup's tag (setups that run `dbus-update-activation-environment
+            # --all` copy DOTSWITCH_OWNER into everything systemd starts afterwards).
             continue
         listed = any(_matches_autostart(c, argv, env) for c in (entries if owner == tag else prof.autostart))
         if windows is not None and in_window(pid):

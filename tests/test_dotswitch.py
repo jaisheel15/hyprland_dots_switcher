@@ -516,6 +516,35 @@ hl.exec_cmd("outside-the-start-block")
         self.store.use("other")
         self.assertTrue(self.wait_for(lambda: not self.tagged("caelestia", ["sleep", "4242"])))
 
+    def test_login_programs_not_started_by_hyprland_survive(self):
+        # Your own nm-applet, started by systemd's XDG autostart, while the setup you leave also lists it.
+        def _cgroup(pid):
+            try:
+                return next((l[3:].strip() for l in open(f"/proc/{pid}/cgroup") if l.startswith("0::")), None)
+            except OSError:
+                return None
+        if _cgroup(os.getpid()) in (None, "/") or _cgroup(os.getpid()) == _cgroup(1):
+            self.skipTest("no distinct cgroups here")
+        self.store.adopt("caelestia", ["hypr"], autostart=["sleep 4280"])
+        self.store.import_profile("other", self.other_src, ["hypr"], autostart=[])
+        lock = self.home / "run" / "hypr" / self.sid / "hyprland.lock"
+        write(lock, "1\nwayland-1\n")  # "Hyprland" lives in another cgroup than this process's children
+        systemd_started = self.spawn(["sleep", "4280"])
+        # Started by systemd after a setup leaked its tag (dbus-update-activation-environment --all).
+        leaked_tag = self.spawn(["sleep", "4281"], owner=f"caelestia@{self.sid}")
+        self.store.use("other")
+        time.sleep(0.5)
+        self.assertIsNone(systemd_started.poll(), "stopped a program Hyprland didn't start")
+        self.assertIsNone(leaked_tag.poll(), "stopped a systemd program that only inherited the tag")
+        self.store.use("caelestia")
+        write(lock, f"{os.getpid()}\nwayland-1\n")  # now "Hyprland" shares its cgroup: it started it
+        hyprland_started = self.spawn(["sleep", "4280"])
+        shell_helper = self.spawn(["sleep", "4282"], owner=f"caelestia@{self.sid}")
+        self._windows([])  # Hyprland can be asked about windows: unlisted helpers of the shell go too
+        self.store.use("other")
+        self.assertTrue(self.wait_for(lambda: hyprland_started.poll() is not None))
+        self.assertTrue(self.wait_for(lambda: shell_helper.poll() is not None))
+
     def test_never_kills_its_own_parent(self):
         self.store.adopt("caelestia", ["hypr"], autostart=["sleep 4247"])
         self.store.import_profile("other", self.other_src, ["hypr"], autostart=[])

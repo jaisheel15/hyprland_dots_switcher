@@ -203,7 +203,10 @@ read and are listed so you can add them by hand. `dotswitch autostart NAME [--de
 On a switch, dotswitch:
 - stops the old profile's programs: everything it started (tagged with `DOTSWITCH_OWNER=<profile>@<session>`, which
   survives forks and daemons), plus untagged programs of the same Hyprland session whose command line matches one of
-  the old profile's autostart entries (started by Hyprland at login). It never stops its own parent processes.
+  the old profile's autostart entries (started by Hyprland at login). It never stops its own parent processes, and
+  only stops programs in Hyprland's own cgroup: what systemd started (your XDG autostart, services, D-Bus
+  activation) is left alone even if it has the same name as one of the setup's programs, or inherited the tag
+  because the setup ran `dbus-update-activation-environment --all` (dotswitch also clears that leaked tag).
 - starts the new profile's autostart through `hyprctl dispatch 'hl.dsp.exec_cmd(...)'`, so they get Hyprland's env.
 
 Not covered: programs started through D-Bus activation (e.g. a keyring daemon) and environment variables set by the
