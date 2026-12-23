@@ -200,7 +200,7 @@ def _menu(store: Store) -> int:
         menu.notify("dotswitch: switch failed", str(e), error=True)
         raise
     d = deps.check(store.get(name))
-    menu.notify(f"switched to {name}", f"missing: {' '.join(d.missing_packages + d.missing_programs)}" if d else "")
+    menu.notify(f"switched to {name}", f"missing: {' '.join(d.names)}" if d else "")
     print(f"switched to {name!r}")
     return 0
 
@@ -278,8 +278,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"warning: {w}", file=sys.stderr)
             d = deps.check(store.get(args.name))
             if d:
-                need = d.missing_packages + [p for p in d.missing_programs if p not in d.missing_packages]
-                print(f"warning: {args.name!r} needs things that aren't installed: {' '.join(need)}. "
+                print(f"warning: {args.name!r} needs things that aren't installed: {' '.join(d.names)}. "
                       f"See 'dotswitch deps {args.name}'", file=sys.stderr)
             ops = store.use(args.name, run_hooks=not args.no_hooks, dry_run=args.dry_run,
                             log=lambda s: print(s, file=sys.stderr))
@@ -329,6 +328,9 @@ def main(argv: list[str] | None = None) -> int:
             for prog in d.missing_programs:
                 pkg = d.package_for.get(prog)
                 print(f"program its autostart runs, not found: {prog}" + (f"  (package: {pkg})" if pkg else ""))
+            for mod in d.missing_qml:
+                pkg = d.package_for.get(mod)
+                print(f"QML module its shell imports, not installed: {mod}" + (f"  (package: {pkg})" if pkg else ""))
             if d.unknown:
                 print("couldn't tell which package provides: " + " ".join(d.unknown)
                       + " (run 'sudo pacman -Fy' once to let pacman look it up, or search the AUR)")

@@ -98,7 +98,7 @@ Set `DOTSWITCH_NO_HOOKS=1` to skip start/stop hooks, autostart, theme settings a
 
 - Hyprland 0.5x only reads `hyprland.lua`: dots that only ship `hyprland.conf` won't work (dotswitch warns).
 - Installers are never run, so things they set up (Python venvs, systemd services, packages) are up to you;
-  `deps` covers packages and programs.
+  `deps` covers packages, programs its autostart runs, and QML modules its shell (quickshell) imports.
 - Programs started through D-Bus activation and env vars set with `hl.env(...)` stay until you log out.
 
 ## Testing (never touches your real ~/.config)
@@ -109,6 +109,20 @@ DOTSWITCH_RANDOM_RUNS=500 python -m unittest tests.test_random
                                # stress test: random switches, edits, updates and crashes, checking nothing is lost
 scripts/test-docker.sh         # same tests in an Arch container: no network, read-only, tmpfs HOME
 scripts/test-docker.sh --shell # explore inside the sandbox
+```
+
+## Test VM (a real Hyprland login)
+
+`scripts/vm.sh` runs dotswitch in a QEMU virtual machine (official Arch cloud image, KVM, 3D through virgl):
+a real login with its own kernel, users, D-Bus and systemd, so nothing is shared with your session.
+
+```bash
+scripts/vm.sh create      # download + verify the image (~570 MB), install Hyprland, quickshell, foot...
+scripts/vm.sh headless && scripts/vm.sh ssh 'bash -s' < scripts/vm-caelestia.sh   # optional: build Caelestia
+scripts/vm.sh start       # a window on your desktop: logs in and starts Hyprland
+scripts/vm.sh hypr dotswitch status          # run commands inside the VM's Hyprland session
+scripts/vm.sh hypr grim /tmp/s.png && scripts/vm.sh get /tmp/s.png .   # screenshot
+scripts/vm.sh stop        # or: destroy
 ```
 
 ## Nested Hyprland preview

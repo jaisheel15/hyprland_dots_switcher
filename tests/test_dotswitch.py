@@ -803,6 +803,30 @@ class TestDeps(FakeHome):
         self.assertIn("dotswitch-test-missing-prog-xyz", d.unknown)
 
 
+    def test_qml_modules_its_shell_imports(self):
+        from dotswitch.core import Profile
+        from dotswitch.deps import check, qml_modules
+        files = self.home / "store" / "files"
+        write(files / "quickshell" / "ii" / "shell.qml",
+              'import QtQuick\nimport QtQuick.Layouts 1.15\nimport org.kde.kirigami as Kirigami\n'
+              'import qs.modules.common\nimport qs\nimport "./widgets"\nimport "util.js" as U\n'
+              'import Shipped.Thing\n// import Not.AnImport\nItem {}\n')
+        write(files / "quickshell" / "ii" / "plugin" / "qmldir", "module Shipped.Thing\n")
+        write(files / "hypr" / "x.qml", "  import Quickshell.Io\n")
+        prof = Profile(name="q", root=self.home / "store", paths=["quickshell", "hypr"])
+        self.assertEqual(qml_modules(prof),
+                         ["QtQuick", "QtQuick.Layouts", "Quickshell.Io", "org.kde.kirigami"])
+        installed = self.home / "qml"
+        for m in ("QtQuick", "QtQuick/Layouts", "Quickshell/Io"):
+            write(installed / m / "qmldir", "module x\n")
+        os.environ["DOTSWITCH_QML_PATH"] = str(installed)
+        self.addCleanup(os.environ.pop, "DOTSWITCH_QML_PATH", None)
+        d = check(prof)
+        self.assertEqual(d.missing_qml, ["org.kde.kirigami"])
+        self.assertIn("org.kde.kirigami", d.names)
+        self.assertTrue(d)
+
+
 class TestHousekeeping(FakeHome):
     def test_undo(self):
         self.setup_two()
