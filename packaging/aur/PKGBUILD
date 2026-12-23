@@ -1,6 +1,6 @@
 # Maintainer: Jaisheel15
 pkgname=dotswitch
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc="Switch between Hyprland dotfile setups (Caelestia, end-4, ...) safely, with crash recovery"
 arch=('any')
