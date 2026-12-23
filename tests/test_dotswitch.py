@@ -1,0 +1,283 @@
+"""Tests run against a throwaway fake $HOME. They never touch your real ~/.config.
+
+Run:  python -m unittest -v           (local, fake HOME in /tmp)
+      ./scripts/test-docker.sh        (same tests inside an Arch container)
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from dotswitch.core import DotswitchError, Store
+
+REPO = Path(__file__).resolve().parent.parent
+REAL_HOME = Path(os.path.expanduser("~")).resolve()
+
+
+def snapshot(root: Path) -> dict:
+    """Everything under root: links (with targets), dirs, files (with content)."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for n in dirnames + filenames:
+            p = Path(dirpath) / n
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                out[rel] = ("link", os.readlink(p))
+            elif p.is_dir():
+                out[rel] = ("dir",)
+            else:
+                out[rel] = ("file", p.read_bytes())
+    return out
+
+
+def write(p: Path, text: str) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+class FakeHome(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="dotswitch-test-")
+        self.home = Path(self._tmp.name).resolve()
+        # Hard safety guard: never operate on the real home directory.
+        assert not str(self.home).startswith(str(REAL_HOME) + "/.config"), self.home
+        self.config = self.home / ".config"
+        self.data = self.home / ".local" / "share"
+        self._old_env = os.environ.copy()
+        os.environ.update(
+            HOME=str(self.home),
+            XDG_CONFIG_HOME=str(self.config),
+            XDG_DATA_HOME=str(self.data),
+        )
+        os.environ.pop("DOTSWITCH_HOME", None)
+        os.environ.pop("DOTSWITCH_NO_HOOKS", None)
+        os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)  # never reload a real Hyprland
+
+        # A fake Caelestia-style setup, plus a dir we never manage.
+        write(self.config / "hypr" / "hyprland.lua", "-- caelestia hypr\n")
+        write(self.config / "hypr" / "scheme" / "current.lua", "-- colours\n")
+        write(self.config / "caelestia" / "shell.json", '{"bar": true}\n')
+        write(self.config / "foot" / "foot.ini", "font=caelestia\n")
+        write(self.config / "fish" / "config.fish", "# unmanaged\n")
+        os.symlink("scheme/current.lua", self.config / "hypr" / "theme.lua")  # relative link inside a profile
+
+        # Another set of dots, as if cloned from git.
+        self.other_src = self.home / "src" / "otherdots" / ".config"
+        write(self.other_src / "hypr" / "hyprland.lua", "-- other hypr\n")
+        write(self.other_src / "waybar" / "config.jsonc", "{}\n")
+        write(self.other_src / "kitty" / "kitty.conf", "font_size 11\n")
+
+        self.store = Store()
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._old_env)
+        self._tmp.cleanup()
+
+    def setup_two(self):
+        self.store.adopt("caelestia", ["hypr", "caelestia", "foot"])
+        self.store.import_profile("other", self.other_src, ["hypr", "waybar", "kitty"])
+
+
+class TestAdopt(FakeHome):
+    def test_adopt_links_and_backs_up(self):
+        before = snapshot(self.config)
+        self.store.adopt("caelestia", ["hypr", "caelestia", "foot"])
+        files = self.data / "dotswitch" / "profiles" / "caelestia" / "files"
+        for p in ("hypr", "caelestia", "foot"):
+            self.assertTrue((self.config / p).is_symlink())
+            self.assertEqual(Path(os.readlink(self.config / p)), files / p)
+        # Content seen through the links is unchanged, including inner symlinks.
+        self.assertEqual((self.config / "hypr" / "hyprland.lua").read_text(), "-- caelestia hypr\n")
+        self.assertEqual(os.readlink(self.config / "hypr" / "theme.lua"), "scheme/current.lua")
+        self.assertEqual((self.config / "fish" / "config.fish").read_text(), "# unmanaged\n")
+        self.assertEqual(self.store.active(), "caelestia")
+        self.assertEqual(self.store.status(), {"hypr": "ok", "caelestia": "ok", "foot": "ok"})
+        # Originals are kept in a backup, byte for byte.
+        (bdir,) = (self.data / "dotswitch" / "backups").iterdir()
+        backed = snapshot(bdir)
+        for k, v in before.items():
+            if k.split("/")[0] in ("hypr", "caelestia", "foot"):
+                self.assertEqual(backed[k], v, k)
+
+    def test_adopt_rejects_bad_input(self):
+        before = snapshot(self.config)
+        for paths in (["nope"], ["../etc"], ["/etc"], ["hypr", "hypr/scheme"], []):
+            with self.assertRaises(DotswitchError, msg=paths):
+                self.store.adopt("x", paths)
+        with self.assertRaises(DotswitchError):
+            self.store.adopt("bad/name", ["hypr"])
+        self.assertEqual(snapshot(self.config), before)
+        self.assertEqual(self.store.list_profiles(), [])
+
+    def test_adopt_twice_refused(self):
+        self.store.adopt("caelestia", ["hypr"])
+        with self.assertRaises(DotswitchError):
+            self.store.adopt("again", ["foot"])
+
+    def test_adopt_failure_rolls_back(self):
+        before = snapshot(self.config)
+
+        def boom(i, op):
+            if i == 3:
+                raise OSError("simulated crash")
+
+        self.store.before_op = boom
+        with self.assertRaises(DotswitchError):
+            self.store.adopt("caelestia", ["hypr", "caelestia", "foot"])
+        self.assertEqual(snapshot(self.config), before)
+        self.assertIsNone(self.store.active())
+        self.assertEqual(self.store.list_profiles(), [])
+
+
+class TestSwitch(FakeHome):
+    def test_import_does_not_touch_config(self):
+        before = snapshot(self.config)
+        self.store.import_profile("other", self.other_src, ["hypr", "waybar", "kitty"])
+        self.assertEqual(snapshot(self.config), before)
+        self.assertIsNone(self.store.active())
+
+    def test_switch_and_back(self):
+        self.setup_two()
+        self.store.use("other", run_hooks=False)
+        self.assertEqual(self.store.active(), "other")
+        self.assertEqual((self.config / "hypr" / "hyprland.lua").read_text(), "-- other hypr\n")
+        self.assertTrue((self.config / "waybar" / "config.jsonc").exists())
+        self.assertFalse((self.config / "caelestia").exists())  # not owned by "other"
+        self.assertFalse((self.config / "foot").exists())
+        self.assertEqual((self.config / "fish" / "config.fish").read_text(), "# unmanaged\n")
+
+        # Edit while on "other": it must persist in that profile.
+        write(self.config / "kitty" / "kitty.conf", "font_size 14\n")
+
+        self.store.use("caelestia", run_hooks=False)
+        self.assertEqual((self.config / "hypr" / "hyprland.lua").read_text(), "-- caelestia hypr\n")
+        self.assertEqual((self.config / "caelestia" / "shell.json").read_text(), '{"bar": true}\n')
+        self.assertFalse((self.config / "waybar").exists())
+        self.assertFalse((self.config / "kitty").exists())
+
+        self.store.use("other", run_hooks=False)
+        self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "font_size 14\n")
+
+    def test_unmanaged_dir_in_the_way_is_backed_up(self):
+        self.setup_two()
+        write(self.config / "kitty" / "kitty.conf", "my own kitty\n")  # user's real dir, not in any profile
+        self.store.use("other", run_hooks=False)
+        self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "font_size 11\n")
+        found = list((self.data / "dotswitch" / "backups").glob("*-other/kitty/kitty.conf"))
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].read_text(), "my own kitty\n")
+
+    def test_crash_at_every_step_rolls_back(self):
+        self.setup_two()
+        n_ops = len(self.store.plan("other"))
+        self.assertGreater(n_ops, 3)
+        for fail_at in range(n_ops):
+            with self.subTest(fail_at=fail_at):
+                cfg_before = snapshot(self.config)
+                profiles_before = snapshot(self.store.profiles_dir)
+
+                def boom(i, op, fail_at=fail_at):
+                    if i == fail_at:
+                        raise OSError("simulated crash")
+
+                self.store.before_op = boom
+                with self.assertRaises(DotswitchError):
+                    self.store.use("other", run_hooks=False)
+                self.store.before_op = None
+                self.assertEqual(snapshot(self.config), cfg_before)
+                self.assertEqual(snapshot(self.store.profiles_dir), profiles_before)
+                self.assertEqual(self.store.active(), "caelestia")
+        # And it still works afterwards.
+        self.store.use("other", run_hooks=False)
+        self.assertEqual(self.store.active(), "other")
+
+    def test_dry_run_changes_nothing(self):
+        self.setup_two()
+        before = snapshot(self.home)
+        ops = self.store.use("other", dry_run=True)
+        self.assertTrue(ops)
+        self.assertEqual(snapshot(self.home), before)
+
+    def test_use_active_is_noop(self):
+        self.setup_two()
+        self.assertEqual(self.store.use("caelestia", run_hooks=False), [])
+
+    def test_status_detects_tampering(self):
+        self.store.adopt("caelestia", ["hypr", "caelestia", "foot"])
+        (self.config / "foot").unlink()
+        write(self.config / "foot" / "foot.ini", "someone replaced me\n")
+        (self.config / "caelestia").unlink()
+        self.assertEqual(self.store.status(), {"hypr": "ok", "caelestia": "missing", "foot": "replaced"})
+
+    def test_unknown_profile(self):
+        with self.assertRaises(DotswitchError):
+            self.store.use("ghost")
+
+
+class TestHooks(FakeHome):
+    def _wait_for(self, p: Path, timeout=5.0) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            if p.exists():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_hooks_run_on_switch(self):
+        marks = self.home / "marks"
+        marks.mkdir()
+        self.store.adopt("caelestia", ["hypr"], stop=[f"touch {marks}/caelestia-stopped"],
+                         start=[f"touch {marks}/caelestia-started"])
+        self.store.import_profile("other", self.other_src, ["hypr"], start=[f"touch {marks}/other-started"])
+        self.store.use("other")
+        self.assertTrue((marks / "caelestia-stopped").exists())  # stop hooks are synchronous
+        self.assertTrue(self._wait_for(marks / "other-started"))
+        self.assertFalse((marks / "caelestia-started").exists())
+
+    def test_env_disables_hooks(self):
+        marks = self.home / "marks"
+        marks.mkdir()
+        self.store.adopt("caelestia", ["hypr"], stop=[f"touch {marks}/stopped"])
+        self.store.import_profile("other", self.other_src, ["hypr"], start=[f"touch {marks}/started"])
+        os.environ["DOTSWITCH_NO_HOOKS"] = "1"
+        self.store.use("other")
+        time.sleep(0.3)
+        self.assertEqual(list(marks.iterdir()), [])
+
+
+class TestCLI(FakeHome):
+    def run_cli(self, *args) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-m", "dotswitch", *args], cwd=REPO,
+                              capture_output=True, text=True, env=os.environ.copy())
+
+    def test_cli_flow(self):
+        r = self.run_cli("adopt", "caelestia", "hypr", "caelestia", "foot", "--package", "definitely-not-a-pkg")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_cli("import", "other", str(self.other_src), "hypr", "waybar", "kitty")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_cli("list")
+        self.assertEqual(r.stdout.split("\n")[:2], ["* caelestia", "  other"])
+        r = self.run_cli("use", "other", "--dry-run")
+        self.assertIn("would link", r.stdout)
+        self.assertEqual(self.store.active(), "caelestia")
+        r = self.run_cli("use", "other", "--no-hooks")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.run_cli("current").stdout.strip(), "other")
+        self.assertEqual(self.run_cli("status").returncode, 0)
+        r = self.run_cli("use", "caelestia", "--no-hooks")
+        if Path("/usr/bin/pacman").exists():
+            self.assertIn("missing packages: definitely-not-a-pkg", r.stderr)
+        r = self.run_cli("use", "ghost")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no such profile", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

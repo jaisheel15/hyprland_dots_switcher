@@ -1,0 +1,44 @@
+# dotswitch
+
+Switch between Hyprland dotfile setups (Caelestia, others) without losing anything.
+
+Each setup is a **profile** in `~/.local/share/dotswitch/profiles/<name>/`. When a profile is
+active, the folders it owns in `~/.config` are symlinks into it, so your edits are saved in the profile.
+Anything that's in the way gets moved to `~/.local/share/dotswitch/backups/`. Nothing is deleted.
+If a switch fails halfway, it rolls back.
+
+```bash
+python -m dotswitch adopt caelestia hypr caelestia foot fuzzel --stop "caelestia shell -k" --start "caelestia shell -d"
+python -m dotswitch import other ~/src/otherdots/.config hypr waybar kitty --start waybar --stop "pkill -x waybar"
+python -m dotswitch use other --dry-run
+python -m dotswitch use other
+python -m dotswitch status
+```
+
+Set `DOTSWITCH_NO_HOOKS=1` to skip start/stop hooks and `hyprctl reload`.
+
+## Testing (never touches your real ~/.config)
+
+```bash
+python -m unittest -v          # fake HOME in /tmp
+scripts/test-docker.sh         # same tests in an Arch container: no network, read-only, tmpfs HOME
+scripts/test-docker.sh --shell # explore inside the sandbox
+```
+
+## Nested Hyprland preview
+
+Runs a second Hyprland in a window, with its own home folder (`~/.cache/dotswitch-preview/home`),
+its own runtime folder and its own D-Bus session. Your real configs are copied into it once and never written to.
+
+```bash
+scripts/preview.sh start            # open the nested window (first run copies your Caelestia configs)
+scripts/preview.sh setup            # save the copied Caelestia setup as a profile + add the demo profile
+scripts/preview.sh dotswitch use demo
+scripts/preview.sh dotswitch use caelestia
+scripts/preview.sh status
+scripts/preview.sh stop             # close it and everything it started
+scripts/preview.sh reset            # stop + delete the sandbox
+```
+
+Not isolated: systemd user services and the system bus (polkit, geoclue) are shared with your real session.
+Keys like SUPER are usually grabbed by your real Hyprland, so drive the preview with `preview.sh` from a normal terminal.
