@@ -527,6 +527,42 @@ hl.exec_cmd("outside-the-start-block")
         self.assertIn("parent-survived", r.stdout, r.stderr)
 
 
+    def _windows(self, pids):
+        import dotswitch.core as core
+        old = core._window_pids
+        core._window_pids = lambda: set(pids)
+        self.addCleanup(setattr, core, "_window_pids", old)
+
+    def test_open_apps_are_never_stopped(self):
+        # Apps opened from the profile's launcher inherit its tag; an autostart "kitty" matches your own kitty.
+        self.store.adopt("caelestia", ["hypr"], autostart=["sleep 4260"])
+        self.store.import_profile("other", self.other_src, ["hypr"], autostart=[])
+        tag = f"caelestia@{self.sid}"
+        window_app = self.spawn(["sleep", "4261"], owner=tag)                    # e.g. firefox from the launcher
+        terminal = self.spawn(["sh", "-c", "sleep 4262; :"], owner=tag)          # a terminal...
+        self.assertTrue(self.wait_for(lambda: any(a == ["sleep", "4262"] for _, a, _ in __import__(
+            "dotswitch.core", fromlist=["x"])._own_processes())))
+        own_same_name = self.spawn(["sleep", "4260"])                            # your own copy, with a window
+        helper = self.spawn(["sleep", "4263"], owner=tag)                        # a background helper of the shell
+        self._windows([window_app.pid, terminal.pid, own_same_name.pid])
+        self.store.use("other")
+        self.assertTrue(self.wait_for(lambda: helper.poll() is not None))
+        for p in (window_app, terminal, own_same_name):
+            self.assertIsNone(p.poll(), p.args)
+        import dotswitch.core as core
+        self.assertTrue(any(a == ["sleep", "4262"] for _, a, _ in core._own_processes()), "app inside the terminal")
+
+    def test_without_window_info_only_listed_programs_stop(self):
+        self.store.adopt("caelestia", ["hypr"], autostart=["sleep 4264"])
+        self.store.import_profile("other", self.other_src, ["hypr"], autostart=[])
+        tag = f"caelestia@{self.sid}"
+        listed = self.spawn(["sleep", "4264"], owner=tag)
+        launched = self.spawn(["sleep", "4265"], owner=tag)  # opened from the shell; can't tell if it has a window
+        self.store.use("other")  # the fake session has no Hyprland to ask
+        self.assertTrue(self.wait_for(lambda: listed.poll() is not None))
+        self.assertIsNone(launched.poll())
+
+
 class TestHomePaths(FakeHome):
     def test_home_paths_switch_and_back(self):
         write(self.home / ".local" / "state" / "caelestia" / "scheme.json", '{"mode": "dark"}\n')
@@ -811,3 +847,109 @@ class TestMenu(FakeHome):
         r = subprocess.run([sys.executable, "-m", "dotswitch", "menu"], cwd=REPO, capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.store.active(), "caelestia")
+
+
+class TestReviewFixes(FakeHome):
+    def crash_use(self, name, at):
+        env = {**os.environ, "DOTSWITCH_TEST_CRASH": at}
+        subprocess.run([sys.executable, "-m", "dotswitch", "use", name, "--no-hooks"], cwd=REPO, env=env,
+                       capture_output=True)
+        self.assertIsNotNone(self.store.journal())
+
+    def test_prune_never_deletes_what_recover_needs(self):
+        self.store.import_profile("other", self.other_src, ["hypr"])
+        self.crash_use("other", "1:before")  # your hypr was moved to backups, then the power went out
+        self.assertTrue(all(n for d, _, n in self.store.backups()))
+        with self.assertRaisesRegex(DotswitchError, "recover"):
+            self.store.prune_backups(keep=0)
+        self.store.recover(run_hooks=False)
+        self.assertEqual((self.config / "hypr" / "hyprland.lua").read_text(), "-- caelestia hypr\n")
+
+    def replace_file(self, path: Path, text: str):
+        tmp = path.with_name(path.name + ".new")  # how KDE apps / matugen save: new file renamed over the link
+        tmp.write_text(text)
+        os.replace(tmp, path)
+
+    def test_file_an_app_saved_over_the_link_stays_in_the_profile(self):
+        write(self.other_src / "kdeglobals", "v1\n")
+        self.store.import_profile("other", self.other_src, ["hypr", "kdeglobals"])
+        self.store.import_profile("third", self.other_src, ["hypr"])
+        k = self.config / "kdeglobals"
+        self.store.use("other", run_hooks=False)
+        self.replace_file(k, "edited by app\n")
+        self.assertEqual(self.store.status()["kdeglobals"], "replaced")
+
+        self.store.use("other", run_hooks=False)  # using it again repairs the link, keeping the edit
+        self.assertEqual(self.store.status()["kdeglobals"], "ok")
+        self.assertEqual(k.read_text(), "edited by app\n")
+
+        self.replace_file(k, "edited twice\n")
+        self.store.use("third", run_hooks=False)
+        self.assertFalse(os.path.lexists(k), "the profile's file must not be left behind as if it were yours")
+        self.assertNotIn(str(k), self.store.displaced())
+        self.assertEqual(self.store.get("other").stored("kdeglobals").read_text(), "edited twice\n")
+        self.store.use("other", run_hooks=False)
+        self.assertEqual(k.read_text(), "edited twice\n")
+        old = [p for d, _, _ in self.store.backups() for p in d.rglob("kdeglobals")]
+        self.assertEqual(sorted(p.read_text() for p in old), ["edited by app\n", "v1\n"])  # old copies kept
+
+    def test_crash_while_saving_a_replaced_file_rolls_back(self):
+        write(self.other_src / "kdeglobals", "v1\n")
+        self.setup_two()
+        self.store.import_profile("withk", self.other_src, ["hypr", "kdeglobals"])
+        self.store.use("withk", run_hooks=False)
+        self.replace_file(self.config / "kdeglobals", "edited\n")
+        n_ops = len(self.store.plan("other"))
+        for fail_at in range(n_ops):
+            with self.subTest(fail_at=fail_at):
+                cfg, profs = snapshot(self.config), snapshot(self.store.profiles_dir)
+
+                def boom(i, op, fail_at=fail_at):
+                    if i == fail_at:
+                        raise OSError("simulated crash")
+
+                self.store.before_op = boom
+                with self.assertRaises(DotswitchError):
+                    self.store.use("other", run_hooks=False)
+                self.store.before_op = None
+                self.assertEqual(snapshot(self.config), cfg)
+                self.assertEqual(snapshot(self.store.profiles_dir), profs)
+        for at in range(n_ops):  # and real crashes, undone by recover
+            with self.subTest(crash_at=at):
+                cfg, profs = snapshot(self.config), snapshot(self.store.profiles_dir)
+                self.crash_use("other", f"{at}:after")
+                self.store.recover(run_hooks=False)
+                self.assertEqual(snapshot(self.config), cfg)
+                self.assertEqual(snapshot(self.store.profiles_dir), profs)
+        self.store.use("other", run_hooks=False)
+        self.assertEqual(self.store.get("withk").stored("kdeglobals").read_text(), "edited\n")
+
+    def test_only_one_command_at_a_time(self):
+        self.setup_two()
+        seen = []
+
+        def second_command(i, op):
+            if i == 0:
+                other = Store()
+                for fn in (lambda: other.use("caelestia", run_hooks=False), lambda: other.prune_backups(0),
+                           lambda: other.require_no_journal()):
+                    try:
+                        fn()
+                        seen.append("ran")
+                    except DotswitchError as e:
+                        seen.append(str(e))
+
+        self.store.before_op = second_command
+        self.store.use("other", run_hooks=False)
+        self.store.before_op = None
+        self.assertEqual(len(seen), 3)
+        self.assertIn("another dotswitch command is running", seen[0])
+        self.assertIn("another dotswitch command is running", seen[1])
+        self.assertIn("switching right now", seen[2])  # not "run recover" while it is still running
+        self.assertEqual(self.store.active(), "other")
+        Store().use("caelestia", run_hooks=False)  # free again afterwards
+
+    def test_profile_toml_written_atomically(self):
+        self.setup_two()
+        self.store.redetect_autostart("other")
+        self.assertEqual([p.name for p in self.store.get("other").root.iterdir() if p.suffix == ".tmp"], [])

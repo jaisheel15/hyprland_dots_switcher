@@ -234,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 items = store.backups()
                 for d, size, needed in items:
-                    print(f"{size / 1e6:8.1f} MB  {d.name}" + ("  (holds your set-aside files: kept)" if needed else
+                    print(f"{size / 1e6:8.1f} MB  {d.name}" + ("  (still needed: kept)" if needed else
                                                                  "  (your setup before dotswitch: kept)"
                                                                  if "-adopt-" in d.name else ""))
                 if not items:

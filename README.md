@@ -45,6 +45,11 @@ Other commands: `list`, `current`, `status`, `autostart NAME [--detect]`, `remov
 - **Your own files are safe.** Anything in the way is moved to `~/.local/share/dotswitch/backups/` and comes back
   automatically as soon as you switch to a profile that doesn't own that path. `status` lists what is set aside.
   `backups --prune` never deletes those, nor your setup from before dotswitch.
+- **Apps that save over a link** (KDE apps, matugen: they write a new file and rename it into place) turn a
+  linked file into a plain one (`status` shows `replaced`). The next switch moves that file back into the profile,
+  so the edit is kept there; the profile's older copy goes to backups.
+- **Leaving a profile stops its startup programs**, but never an app that has a window open, or anything running
+  inside one (a shell in your terminal), even if you opened it from that profile's launcher.
 - **Theme settings**: the dconf folders in `settings` (default `/org/gnome/desktop/interface/`: GTK/icon/cursor theme,
   colour scheme, fonts) are saved when you leave a profile and restored when you come back.
 
@@ -58,6 +63,8 @@ dotswitch recover --finish  # or complete it
 ```
 
 Every step is an atomic rename/symlink/unlink, and a journal on disk records how far the switch got.
+Only one dotswitch command changes things at a time (a second one, e.g. a double-pressed menu key, is refused),
+and `backups --prune` refuses to run while an interrupted switch still needs its backups.
 
 Set `DOTSWITCH_NO_HOOKS=1` to skip start/stop hooks, autostart, theme settings and `hyprctl reload`.
 

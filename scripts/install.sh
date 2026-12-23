@@ -22,7 +22,7 @@ cp -r "$REPO/dotswitch" "$LIB/dotswitch"
 find "$LIB/dotswitch" -name __pycache__ -type d -prune -exec rm -r {} +
 cat > "$BIN/dotswitch" <<WRAP
 #!/bin/sh
-PYTHONPATH="$LIB\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -m dotswitch "\$@"
+PYTHONPATH="$LIB\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -P -m dotswitch "\$@"
 WRAP
 chmod +x "$BIN/dotswitch"
 echo "installed: $BIN/dotswitch"

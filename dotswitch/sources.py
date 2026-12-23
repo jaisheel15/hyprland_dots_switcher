@@ -111,7 +111,7 @@ def clone(url: str, dest: Path, ref: str | None = None) -> None:
     cmd = ["git", "clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules"]
     if ref:
         cmd += ["--branch", ref]
-    r = subprocess.run(cmd + [url, str(tmp)], capture_output=True, text=True)
+    r = subprocess.run(cmd + ["--", url, str(tmp)], capture_output=True, text=True)
     if r.returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
         raise DotswitchError(f"git clone failed: {r.stderr.strip()[-400:]}")

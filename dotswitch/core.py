@@ -14,7 +14,10 @@ profile's files/ dir, so edits made while using it land in the profile itself.
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import fcntl
+import functools
 import json
 import os
 import re
@@ -98,6 +101,15 @@ def _check_no_overlap(paths: list[str]) -> None:
                 raise DotswitchError(f"paths overlap: {paths[i]!r} contains {paths[j]!r}")
 
 
+def _locked(fn):
+    """Run a Store method holding the store lock: one dotswitch command changes things at a time."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self.lock():
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 def _toml_multiline_list(items: list[str]) -> str:
     if not items:
         return "[]"
@@ -176,14 +188,19 @@ class Profile:
             f"stop = {_toml_list(self.stop)}\n"
             f"start = {_toml_list(self.start)}\n"
         )
-        self.manifest.write_text(text)
+        tmp = self.manifest.with_suffix(".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, self.manifest)  # never a half-written profile.toml
 
 
 @dataclass
 class Op:
     """One filesystem step of a switch, with enough info to undo it."""
 
-    kind: str  # "unlink" | "backup" | "link" | "restore" (move a set-aside path back from backups)
+    # "unlink" | "backup" | "link" | "restore" (move a set-aside path back from backups)
+    # | "stash" (move a profile's stored copy into backups) | "absorb" (move a real file an app saved over
+    #   a profile's link back into the profile)
+    kind: str
     dest: Path
     target: Path | None = None  # link target (for unlink: the old one)
     backup_to: Path | None = None
@@ -206,6 +223,10 @@ class Op:
             return f"back up {self.dest} -> {self.backup_to}"
         if self.kind == "restore":
             return f"restore your {self.dest} <- {self.backup_to}"
+        if self.kind == "stash":
+            return f"keep the profile's old copy {self.dest} -> {self.backup_to}"
+        if self.kind == "absorb":
+            return f"save {self.dest} (an app replaced the link with a file) back into the profile -> {self.target}"
         return f"link {self.dest} -> {self.target}"
 
 
@@ -219,6 +240,46 @@ class Store:
         self._journal: dict | None = None
         # exec_cmd lines that autostart detection could not read (set by import/adopt).
         self.autostart_skipped: list[str] = []
+        self._lock_depth = 0
+
+    # ---- lock ---------------------------------------------------------
+    @property
+    def lock_file(self) -> Path:
+        return self.root / "lock"
+
+    @contextlib.contextmanager
+    def lock(self):
+        """Exclusive lock on the store. Released by the kernel if we crash; not inherited by children."""
+        if self._lock_depth:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise DotswitchError("another dotswitch command is running right now; try again when it has finished") from None
+        self._lock_depth = 1
+        try:
+            yield
+        finally:
+            self._lock_depth = 0
+            os.close(fd)
+
+    def busy(self) -> bool:
+        """Is another dotswitch command holding the lock right now?"""
+        if self._lock_depth or not self.lock_file.exists():
+            return False
+        try:
+            with self.lock():
+                return False
+        except DotswitchError:
+            return True
 
     # ---- layout -------------------------------------------------------
     @property
@@ -260,6 +321,7 @@ class Store:
         prev = self._state().get("previous")
         return prev if prev in self.list_profiles() else None
 
+    @_locked
     def remove(self, name: str) -> Path:
         """Move a profile out of the way (into backups/), so it can still be recovered by hand."""
         self.require_no_journal()
@@ -279,6 +341,9 @@ class Store:
         if not self.backups_dir.is_dir():
             return []
         needed = {Path(b) for b in self.displaced().values()}
+        j = self.journal()
+        if j:  # an interrupted switch: `recover` needs every backup it made
+            needed |= {Path(d["backup_to"]) for d in j["ops"] if d.get("backup_to")}
         out = []
         for d in sorted(p for p in self.backups_dir.iterdir() if p.is_dir()):
             size = 0
@@ -291,10 +356,12 @@ class Store:
             out.append((d, size, any(n == d or d in n.parents for n in needed)))
         return out
 
+    @_locked
     def prune_backups(self, keep: int, dry_run: bool = False) -> list[Path]:
         """Delete all but the newest `keep` backups; never one that holds a set-aside path."""
         if keep < 0:
             raise DotswitchError("--keep must be 0 or more")
+        self.require_no_journal()  # recover still needs those backups
         # The adopt-* backup is your setup exactly as it was before dotswitch: always kept.
         removable = [d for d, _, needed in self.backups() if not needed and "-adopt-" not in d.name]
         doomed = removable[: max(0, len(removable) - keep)]
@@ -423,6 +490,7 @@ class Store:
         prof.root = final
         return prof
 
+    @_locked
     def import_profile(self, name: str, src_root: Path, paths: list[str],
                        home_src: Path | None = None, **meta) -> Profile:
         """Create a profile from another directory (e.g. a cloned repo's .config). Touches nothing in your home.
@@ -434,6 +502,7 @@ class Store:
             home_src = src_root.parent
         return self._create_profile(name, paths, src_root, home_src, **meta)
 
+    @_locked
     def adopt(self, name: str, paths: list[str], **meta) -> Profile:
         """Turn the current ~/.config setup into a profile and make it active.
 
@@ -490,7 +559,16 @@ class Store:
                 else:
                     ops.append(Op("backup", dest, backup_to=bdir / storage_rel(p)))
             elif dest.exists():
-                ops.append(Op("backup", dest, backup_to=bdir / storage_rel(p)))
+                if current is not None and p in current.paths:
+                    # A path of the active profile that is now a real file or folder: an app saved over our
+                    # link (KDE apps, matugen... write a new file and rename it into place). Those are the
+                    # profile's latest settings, not yours: move them into the profile, old copy to backups.
+                    stored = current.stored(p)
+                    if os.path.lexists(stored):
+                        ops.append(Op("stash", stored, backup_to=bdir / "@replaced" / current.name / storage_rel(p)))
+                    ops.append(Op("absorb", dest, target=stored))
+                else:
+                    ops.append(Op("backup", dest, backup_to=bdir / storage_rel(p)))
 
         if current and current.name != target.name:
             for p in current.paths:
@@ -507,7 +585,7 @@ class Store:
 
         # Bring back your own paths that are no longer owned by the profile we switch to.
         owned = {str(self.dest(p)) for p in target.paths}
-        freed = {str(op.dest) for op in ops if op.kind in ("unlink", "backup")}
+        freed = {str(op.dest) for op in ops if op.kind in ("unlink", "backup", "absorb")}
         for dest_s, bk in sorted(self.displaced().items()):
             if dest_s in owned or not os.path.lexists(bk):
                 continue
@@ -515,6 +593,7 @@ class Store:
                 ops.append(Op("restore", Path(dest_s), backup_to=Path(bk)))
         return ops
 
+    @_locked
     def use(self, name: str, run_hooks: bool = True, dry_run: bool = False,
             log: Callable[[str], None] = lambda s: None) -> list[Op]:
         ops = self.plan(name)
@@ -627,6 +706,8 @@ class Store:
 
     def require_no_journal(self) -> None:
         j = self.journal()
+        if j and self.busy():
+            raise DotswitchError("another dotswitch command is switching right now; wait for it to finish")
         if j:
             raise DotswitchError(
                 f"an earlier {j['kind']} of {j['profile']!r} was interrupted "
@@ -693,6 +774,7 @@ class Store:
                 errors.append(f"{op.describe()}: {e}")
         return errors
 
+    @_locked
     def recover(self, finish: bool = False, run_hooks: bool = True,
                 log: Callable[[str], None] = lambda s: None) -> str:
         j = self.journal()
@@ -731,6 +813,7 @@ class Store:
             self._enter_hooks(self.get(prev), log)
         return f"undid interrupted {j['kind']} of {name!r}; " + (f"back on {prev!r}" if prev else "nothing is managed")
 
+    @_locked
     def redetect_autostart(self, name: str) -> Profile:
         prof = self.get(name)
         prof.autostart, self.autostart_skipped = detect_autostart(prof.files_dir)
@@ -854,9 +937,12 @@ def _is_applied(op: Op) -> bool:
     """Look at the filesystem and say whether `op` has taken effect."""
     if op.kind == "unlink":
         return _readlink(op.dest) != op.target
-    if op.kind == "backup":
+    if op.kind in ("backup", "stash"):
         assert op.backup_to is not None
         return os.path.lexists(op.backup_to) and not os.path.lexists(op.dest)
+    if op.kind == "absorb":
+        assert op.target is not None
+        return os.path.lexists(op.target) and not os.path.lexists(op.dest)
     if op.kind == "link":
         return _readlink(op.dest) == op.target
     if op.kind == "restore":
@@ -868,7 +954,7 @@ def _is_applied(op: Op) -> bool:
 def _apply(op: Op) -> None:
     if op.kind == "unlink":
         op.dest.unlink()
-    elif op.kind == "backup":
+    elif op.kind in ("backup", "stash"):
         assert op.backup_to is not None
         op.backup_to.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -890,6 +976,13 @@ def _apply(op: Op) -> None:
             raise DotswitchError(f"won't restore over {op.dest}: something is already there")
         op.dest.parent.mkdir(parents=True, exist_ok=True)
         os.rename(op.backup_to, op.dest)
+    elif op.kind == "absorb":
+        assert op.target is not None
+        if os.path.lexists(op.target):
+            raise DotswitchError(f"won't overwrite {op.target}: something is already there")
+        op.target.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(op.dest, op.target)
+        _fsync_dir(op.target.parent)
     else:
         raise AssertionError(op.kind)
     _fsync_dir(op.dest.parent)
@@ -899,9 +992,12 @@ def _revert(op: Op) -> None:
     if op.kind == "unlink":
         assert op.target is not None
         os.symlink(op.target, op.dest)
-    elif op.kind == "backup":
+    elif op.kind in ("backup", "stash"):
         assert op.backup_to is not None
         os.rename(op.backup_to, op.dest)
+    elif op.kind == "absorb":
+        assert op.target is not None
+        os.rename(op.target, op.dest)
     elif op.kind == "link":
         op.dest.unlink()
     elif op.kind == "restore":
@@ -993,6 +1089,10 @@ def detect_autostart(files_dir: Path) -> tuple[list[str], list[str]]:
 # survives forks and daemonizing. Leaving a profile stops everything with that tag, plus untagged
 # processes of the same Hyprland session whose command line matches one of the profile's autostart
 # entries (those were started by Hyprland itself at login).
+# The tag is also inherited by apps you open from the profile's launcher or bar, and an autostart entry
+# like "kitty" also matches the terminals you opened yourself. So anything that owns a window, and
+# everything running inside it, is never stopped. When Hyprland can't be asked for its windows, only
+# processes whose command matches one of the profile's entries are stopped.
 
 def _session_id() -> str:
     return os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "nosession"
@@ -1076,18 +1176,57 @@ def _matches_autostart(cmd: str, argv: list[str], env: dict[str, str]) -> bool:
     return False
 
 
+def _window_pids() -> set[int] | None:
+    """PIDs of the processes that own a window in this Hyprland session; None if Hyprland can't be asked."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or not shutil.which("hyprctl"):
+        return None
+    try:
+        r = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=10)
+        data = json.loads(r.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+    if r.returncode != 0 or not isinstance(data, list):
+        return None
+    return {c["pid"] for c in data if isinstance(c, dict) and isinstance(c.get("pid"), int) and c["pid"] > 1}
+
+
+def _ppid(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def _stop_autostart(prof: Profile, log: Callable[[str], None]) -> None:
     tag, sid = _owner_tag(prof.name), _session_id()
     protected = _ancestors()
+    windows = _window_pids()
+    entries = list(dict.fromkeys(prof.autostart + prof.start))
+
+    def in_window(pid: int) -> bool:
+        seen: set[int] = set()
+        while pid > 1 and pid not in seen:
+            if pid in windows:
+                return True
+            seen.add(pid)
+            pid = _ppid(pid)
+        return False
+
     victims = []
     for pid, argv, env in _own_processes():
         if pid in protected:
             continue
         owner = env.get("DOTSWITCH_OWNER")
-        if owner == tag:
+        if owner != tag and not (owner is None and sid != "nosession"
+                                 and env.get("HYPRLAND_INSTANCE_SIGNATURE") == sid):
+            continue
+        listed = any(_matches_autostart(c, argv, env) for c in (entries if owner == tag else prof.autostart))
+        if windows is not None and in_window(pid):
+            continue  # an app you have open, or something running in it (a shell in your terminal)
+        if owner == tag and (listed or windows is not None):
             victims.append((pid, argv))
-        elif owner is None and sid != "nosession" and env.get("HYPRLAND_INSTANCE_SIGNATURE") == sid \
-                and any(_matches_autostart(c, argv, env) for c in prof.autostart):
+        elif owner is None and listed:
             victims.append((pid, argv))
     if not victims:
         return
