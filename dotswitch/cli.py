@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 from .core import DotswitchError, Store, missing_packages, profile_warnings, source_warnings
 from . import deps, menu
+from .update import update_profile
 from .sources import clone, detect_layout, is_git_url
 
 
@@ -69,6 +71,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep", type=int, default=5, help="with --prune: how many to keep (default 5)")
     p.add_argument("--dry-run", "-n", action="store_true", help="with --prune: only show what would go")
 
+    p = sub.add_parser("update", help="update an imported profile from its git repo or folder, keeping your edits")
+    p.add_argument("name")
+    p.add_argument("--dry-run", "-n", action="store_true", help="show what would change")
+    p.add_argument("--add", action="append", metavar="PATH", default=[],
+                   help="also take a path that is new upstream (repeatable), e.g. --add fastfetch")
+    p.add_argument("--no-hooks", action="store_true", help="don't reload Hyprland afterwards")
+
     p = sub.add_parser("deps", help="show what a profile needs that isn't installed")
     p.add_argument("name")
     p.add_argument("--install", action="store_true", help="run the install command (paru/yay/pacman)")
@@ -130,11 +139,47 @@ def _import(store: Store, args) -> int:
         print(f"warning: {w}", file=sys.stderr)
     meta = _meta(args)
     meta["source"] = args.source if is_git_url(args.source) else str(root.resolve())
+    # Remember where in the source things came from, so `dotswitch update` can fetch them again.
+    meta["source_ref"] = args.ref or ""
+    meta["source_config"] = os.path.relpath(os.path.abspath(src), os.path.abspath(root))
+    meta["source_home"] = os.path.relpath(os.path.abspath(home_src), os.path.abspath(root)) if home_src else ""
     prof = store.import_profile(args.name, src, paths, home_src=home_src, **meta)
     print(f"created profile {prof.name!r} with {len(prof.paths)} path(s)")
     _print_autostart(store, prof)
     for w in profile_warnings(prof):
         print(f"warning: {w}", file=sys.stderr)
+    return 0
+
+
+_LABELS = {"upstream": "updated ", "merged": "merged  ", "conflict": "CONFLICT", "added": "added   "}
+
+
+def _update(store: Store, args) -> int:
+    res = update_profile(store, args.name, dry_run=args.dry_run, add=args.add, run_hooks=not args.no_hooks,
+                         log=lambda s: print(s, file=sys.stderr))
+    would = "would be " if args.dry_run else ""
+    for c in res.changes:
+        print(f"{_LABELS[c.action]} {c.path}" + (f"  ({c.detail})" if c.detail else ""))
+    n_up, n_merged, n_conf = res.count("upstream"), res.count("merged"), res.count("conflict")
+    if not res.changes:
+        print(f"{args.name!r} is up to date" + (f" (keeping {res.kept_yours} file(s) you changed)" if res.kept_yours else ""))
+    else:
+        print(f"{would}updated {args.name!r}: {n_up} from upstream, {n_merged} merged with your edits, "
+              f"{res.kept_yours} of yours kept as they are, {n_conf} conflict(s)")
+    if n_conf:
+        where = f" in {res.backup / 'conflicts'}" if res.backup else ""
+        print(f"conflicts keep your version; upstream's is saved{where or ' in backups'} as <file>.upstream")
+    if res.autostart is not None:
+        print(f"autostart {would}updated to follow upstream ({len(res.autostart)} entries)")
+    if res.removed_paths:
+        print("deleted upstream, kept yours: " + " ".join(res.removed_paths))
+    if res.new_paths:
+        print("new upstream, not in this profile: " + " ".join(res.new_paths)
+              + f"\n  take them with: dotswitch update {args.name} " + " ".join(f"--add {p}" for p in res.new_paths))
+    if res.backup and res.applied:
+        print(f"the previous version is in {res.backup / 'profile'}")
+    if res.applied and store.active() == args.name:
+        print("running programs keep their old settings until they reload; switch away and back to restart them")
     return 0
 
 
@@ -239,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
                                                                  if "-adopt-" in d.name else ""))
                 if not items:
                     print("no backups")
+        elif args.cmd == "update":
+            return _update(store, args)
         elif args.cmd == "deps":
             d = deps.check(store.get(args.name))
             if not d:

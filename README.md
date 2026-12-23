@@ -37,6 +37,26 @@ Bind the picker in each profile's Hyprland config, e.g. `hl.bind("SUPER + SHIFT 
 Other commands: `list`, `current`, `status`, `autostart NAME [--detect]`, `remove NAME` (moves it to backups),
 `backups [--prune --keep N]`, `recover [--finish]`.
 
+### Updating a profile from its repo
+
+```bash
+dotswitch update end4 --dry-run   # see what would change
+dotswitch update end4             # fetch the repo again and bring in its changes
+dotswitch update end4 --add fastfetch   # also take a folder that is new upstream
+```
+
+Each imported profile keeps an untouched copy of the files as imported, so dotswitch can tell your edits
+apart from the author's:
+
+- a file only upstream changed is updated; a file only you changed is kept;
+- a text file you both changed is merged when the changes don't overlap;
+- otherwise it's a **conflict**: your version stays, upstream's is saved in backups as `<file>.upstream`;
+- your startup list follows upstream's, unless you edited it.
+
+The old version of the profile is kept in backups, and `recover` handles a crash mid-update. Works for
+profiles imported from git or from a folder (it re-reads the folder). Running programs keep their old settings
+until they reload: switch away and back to restart them.
+
 ### What a profile owns
 
 - Paths in `~/.config` (`hypr`, `quickshell`, `starship.toml`) and anywhere in home with `~/`
@@ -79,6 +99,8 @@ Set `DOTSWITCH_NO_HOOKS=1` to skip start/stop hooks, autostart, theme settings a
 
 ```bash
 python -m unittest -v          # fake HOME in /tmp, never your real session bus
+DOTSWITCH_RANDOM_RUNS=500 python -m unittest tests.test_random
+                               # stress test: random switches, edits, updates and crashes, checking nothing is lost
 scripts/test-docker.sh         # same tests in an Arch container: no network, read-only, tmpfs HOME
 scripts/test-docker.sh --shell # explore inside the sandbox
 ```

@@ -7,6 +7,7 @@ Run:  python -m unittest -v           (local, fake HOME in /tmp)
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -973,3 +974,138 @@ class TestReviewFixes(FakeHome):
         self.setup_two()
         self.store.redetect_autostart("other")
         self.assertEqual([p.name for p in self.store.get("other").root.iterdir() if p.suffix == ".tmp"], [])
+
+
+class TestUpdate(TestSources):
+    LUA_V1 = ("-- top\n-- a\n-- b\n-- c\n-- d\n"
+              'hl.on("hyprland.start", function()\n    hl.exec_cmd("qs -c ii")\nend)\n-- bottom\n')
+
+    def commit(self, repo: Path, files: dict[str, str | None], msg="v2"):
+        for rel, text in files.items():
+            if text is None:
+                (repo / rel).unlink()
+            else:
+                write(repo / rel, text)
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", msg], check=True)
+
+    def setup_repo(self):
+        repo = self.make_repo("dots", {
+            "dots/.config/hypr/hyprland.lua": self.LUA_V1,
+            "dots/.config/hypr/old.lua": "-- old\n",
+            "dots/.config/hypr/scripts/run.sh": "#!/bin/sh\necho v1\n",
+            "dots/.config/kitty/kitty.conf": "font_size 11\n",
+            "dots/.local/state/x/a.json": '{"v": 1}\n',
+        })
+        os.chmod(repo / "dots/.config/hypr/scripts/run.sh", 0o755)
+        self.commit(repo, {}, "chmod")
+        r = self.cli("import", "dots", f"file://{repo}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.store.adopt("caelestia", ["hypr"])
+        self.store.use("dots", run_hooks=False)
+        # Your edits, made while using it.
+        cfg = self.config
+        (cfg / "hypr/hyprland.lua").write_text(self.LUA_V1.replace("-- top", "-- top (mine)"))
+        (cfg / "kitty/kitty.conf").write_text("font_size 14\n")
+        (self.home / ".local/state/x/a.json").write_text('{"v": "mine"}\n')
+        # Upstream's new version.
+        self.commit(repo, {
+            "dots/.config/hypr/hyprland.lua": self.LUA_V1.replace("-- bottom", "-- bottom v2").replace(
+                '    hl.exec_cmd("qs -c ii")\n', '    hl.exec_cmd("qs -c ii")\n    hl.exec_cmd("hypridle")\n'),
+            "dots/.config/hypr/old.lua": None,
+            "dots/.config/hypr/new.lua": "-- new\n",
+            "dots/.config/hypr/scripts/run.sh": "#!/bin/sh\necho v2\n",
+            "dots/.local/state/x/a.json": '{"v": 2}\n',
+            "dots/.config/fastfetch/config.jsonc": "{}\n",
+        })
+        return repo
+
+    def test_update_keeps_your_edits_and_takes_upstreams(self):
+        self.setup_repo()
+        before = snapshot(self.store.get("dots").root)
+        r = self.cli("update", "dots", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(snapshot(self.store.get("dots").root), before, "dry run changed the profile")
+        self.assertIn("would be updated", r.stdout)
+
+        r = self.cli("update", "dots")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out, cfg = r.stdout, self.config
+        self.assertIn("merged   hypr/hyprland.lua", out)
+        self.assertIn("CONFLICT @home/.local/state/x/a.json", out)
+        lua = (cfg / "hypr/hyprland.lua").read_text()
+        self.assertIn("-- top (mine)", lua)       # yours
+        self.assertIn("-- bottom v2", lua)        # upstream's, in the same file
+        self.assertEqual((cfg / "kitty/kitty.conf").read_text(), "font_size 14\n")  # only you changed it
+        self.assertEqual((cfg / "hypr/new.lua").read_text(), "-- new\n")
+        self.assertFalse((cfg / "hypr/old.lua").exists())
+        self.assertIn("echo v2", (cfg / "hypr/scripts/run.sh").read_text())
+        self.assertTrue(os.access(cfg / "hypr/scripts/run.sh", os.X_OK), "lost the executable bit")
+        self.assertEqual((self.home / ".local/state/x/a.json").read_text(), '{"v": "mine"}\n')  # conflict: yours
+        saved = list(self.store.backups_dir.rglob("a.json.upstream"))
+        self.assertEqual([p.read_text() for p in saved], ['{"v": 2}\n'])
+        prof = self.store.get("dots")
+        self.assertEqual(prof.autostart, ["qs -c ii", "hypridle"])  # you never edited it: follows upstream
+        self.assertEqual(set(self.store.status().values()), {"ok"})  # still linked while active
+        self.assertIn("--add fastfetch", out)
+        self.assertEqual(len(list(self.store.backups_dir.glob("*-update-dots/profile/files"))), 1)
+
+        # Take the new folder; then there's nothing left to do.
+        r = self.cli("update", "dots", "--add", "fastfetch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("fastfetch", self.store.get("dots").paths)
+        self.store.use("dots", run_hooks=False)
+        self.assertEqual((cfg / "fastfetch/config.jsonc").read_text(), "{}\n")
+        n_backups = len(self.store.backups())
+        r = self.cli("update", "dots")
+        self.assertIn("is up to date", r.stdout)
+        self.assertNotIn("previous version", r.stdout)
+        self.assertEqual(len(self.store.backups()), n_backups, "an update with nothing new made a backup")
+
+        # Next upstream change applies on top of the merged state (the clean copy moved forward).
+        (self.home / ".local/state/x/a.json").write_text('{"v": 2}\n')  # you resolve the conflict
+        r = self.cli("update", "dots")
+        self.assertIn("is up to date", r.stdout)
+
+    def test_update_from_a_folder_and_old_profiles(self):
+        src = self.home / "mydots" / ".config"
+        write(src / "hypr" / "hyprland.lua", "-- v1\n")
+        r = self.cli("import", "local", str(src), "hypr")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        write(src / "hypr" / "hyprland.lua", "-- v2\n")
+        r = self.cli("update", "local")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.store.get("local").stored("hypr") / "hyprland.lua").read_text(), "-- v2\n")
+
+        # A profile imported before the clean copy was kept: falls back to its git clone.
+        repo = self.make_repo("old", {"dots/.config/hypr/hyprland.lua": "-- v1\n"})
+        self.cli("import", "old", f"file://{repo}")
+        shutil.rmtree(self.store.get("old").upstream_dir)
+        self.commit(repo, {"dots/.config/hypr/hyprland.lua": "-- v2\n"})
+        r = self.cli("update", "old")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.store.get("old").stored("hypr") / "hyprland.lua").read_text(), "-- v2\n")
+
+        self.store.adopt("caelestia", ["foot"])
+        r = self.cli("update", "caelestia")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("adopted", r.stderr)
+
+    def test_crash_during_update_is_recoverable(self):
+        self.setup_repo()
+        for at, finish in (("0:before", False), ("0:after", False), ("1:before", False), ("0:after", True)):
+            with self.subTest(at=at, finish=finish):
+                before = snapshot(self.store.get("dots").root)
+                env = {**os.environ, "DOTSWITCH_TEST_CRASH": at}
+                subprocess.run([sys.executable, "-m", "dotswitch", "update", "dots", "--no-hooks"], cwd=REPO,
+                               env=env, capture_output=True)
+                self.assertIsNotNone(self.store.journal())
+                self.assertIn("updat", self.store.recover(finish=finish, run_hooks=False))
+                self.assertEqual(self.store.list_profiles(), ["caelestia", "dots"])
+                self.assertEqual(set(self.store.status().values()), {"ok"})
+                lua = (self.config / "hypr/hyprland.lua").read_text()
+                if finish:
+                    self.assertIn("-- bottom v2", lua)
+                    return
+                self.assertEqual(snapshot(self.store.get("dots").root), before)

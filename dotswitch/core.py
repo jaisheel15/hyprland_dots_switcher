@@ -130,7 +130,10 @@ class Profile:
     start: list[str] = field(default_factory=list)
     stop: list[str] = field(default_factory=list)
     autostart: list[str] = field(default_factory=list)
-    source: str = ""  # where it was imported from (git URL or folder), for reference
+    source: str = ""  # where it was imported from (git URL or folder); `update` fetches from here
+    source_ref: str = ""     # git branch or tag it was cloned from ("" = the default branch)
+    source_config: str = ""  # inside the source: the folder that maps to ~/.config ("." = its root)
+    source_home: str = ""    # inside the source: the folder that maps to ~ ("" = none)
     # dconf folders saved when leaving the profile and loaded when entering it (GTK/icon/cursor theme, fonts...).
     settings: list[str] = field(default_factory=lambda: list(DEFAULT_SETTINGS))
 
@@ -144,6 +147,11 @@ class Profile:
     @property
     def manifest(self) -> Path:
         return self.root / "profile.toml"
+
+    @property
+    def upstream_dir(self) -> Path:
+        """An untouched copy of the files as imported: tells your edits apart from upstream's."""
+        return self.root / "upstream"
 
     @classmethod
     def load(cls, root: Path) -> "Profile":
@@ -166,6 +174,9 @@ class Profile:
             stop=list(hooks.get("stop", [])),
             autostart=list(data.get("autostart", [])),
             source=str(data.get("source", "")),
+            source_ref=str(data.get("source_ref", "")),
+            source_config=str(data.get("source_config", "")),
+            source_home=str(data.get("source_home", "")),
             settings=[validate_dconf_dir(d) for d in data.get("settings", DEFAULT_SETTINGS)],
         )
 
@@ -174,6 +185,10 @@ class Profile:
         text = (
             f"name = {json.dumps(self.name)}\n"
             f"source = {json.dumps(self.source)}\n"
+            f"# Where in the source the paths come from (used by `dotswitch update`).\n"
+            f"source_ref = {json.dumps(self.source_ref)}\n"
+            f"source_config = {json.dumps(self.source_config)}\n"
+            f"source_home = {json.dumps(self.source_home)}\n"
             f"# Paths relative to $XDG_CONFIG_HOME that this profile owns.\n"
             f"paths = {_toml_list(self.paths)}\n"
             f"# Packages this profile needs (only checked, never installed automatically).\n"
@@ -298,7 +313,8 @@ class Store:
     def list_profiles(self) -> list[str]:
         if not self.profiles_dir.is_dir():
             return []
-        return sorted(p.name for p in self.profiles_dir.iterdir() if (p / "profile.toml").is_file())
+        return sorted(p.name for p in self.profiles_dir.iterdir()
+                      if not p.name.startswith(".") and (p / "profile.toml").is_file())
 
     def get(self, name: str) -> Profile:
         self._check_name(name)
@@ -464,7 +480,7 @@ class Store:
         return paths
 
     def _create_profile(self, name: str, paths: list[str], src_root: Path,
-                        home_src: Path | None = None, **meta) -> Profile:
+                        home_src: Path | None = None, keep_upstream: bool = False, **meta) -> Profile:
         """Copy each owned path from the source into a new profile (staged, then renamed)."""
         paths = self._precheck_create(name, paths, src_root, home_src)
         final = self.profiles_dir / name
@@ -479,6 +495,8 @@ class Store:
                     shutil.copytree(src, dst, symlinks=True)
                 else:
                     shutil.copy2(src, dst, follow_symlinks=False)
+            if keep_upstream:
+                shutil.copytree(staging / "files", staging / "upstream", symlinks=True)
             self.autostart_skipped = []
             if meta.get("autostart") is None:
                 meta["autostart"], self.autostart_skipped = detect_autostart(staging / "files")
@@ -503,7 +521,7 @@ class Store:
         src_root = Path(src_root)
         if home_src is None and src_root.name == ".config":
             home_src = src_root.parent
-        return self._create_profile(name, paths, src_root, home_src, **meta)
+        return self._create_profile(name, paths, src_root, home_src, keep_upstream=True, **meta)
 
     @_locked
     def adopt(self, name: str, paths: list[str], **meta) -> Profile:
@@ -795,6 +813,26 @@ class Store:
         ops = [Op.from_dict(d) for d in j["ops"]]
         k = min(j["done"], len(ops))
         name, prev = j["profile"], j["previous"]
+
+        if j["kind"] == "update":  # swapping in an updated copy of a profile; which profile is active doesn't change
+            self._journal = j
+            if finish:
+                for i in range(k, len(ops)):
+                    if not _is_applied(ops[i]):
+                        _apply(ops[i])
+                    self._journal["done"] = i + 1
+                    self._journal_write()
+            else:
+                errors = self._undo(ops[: k + 1])
+                if errors:
+                    raise DotswitchError("recover incomplete (journal kept, safe to re-run): " + "; ".join(errors))
+            self._journal_clear()
+            shutil.rmtree(self.profiles_dir / f".{name}.update", ignore_errors=True)
+            shutil.rmtree(self.root / "sources" / f"{name}.next", ignore_errors=True)
+            if run_hooks and finish and self.active() == name:
+                self._reload_hyprland(log)
+            return (f"finished updating {name!r}" if finish else f"undid the interrupted update of {name!r}; "
+                    "it is as it was before")
 
         if finish:
             if j["kind"] == "adopt" and not (self.profiles_dir / name / "profile.toml").is_file():

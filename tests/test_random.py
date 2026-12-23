@@ -9,6 +9,7 @@ import os, sys, random, shutil, subprocess, tempfile, traceback, unittest
 from pathlib import Path
 
 from dotswitch.core import Store, DotswitchError, is_home_path
+from dotswitch.update import update_profile
 
 REPO = str(Path(__file__).resolve().parent.parent)
 POOL = ["hypr", "foot", "kitty", "kdeglobals", "~/.local/state/x", "~/.icons/t"]
@@ -32,6 +33,9 @@ class Run:
         self.n = 0
         self.user = set()      # markers of your own files: must never be lost
         self.latest = {}       # (profile, path) -> marker of its newest content
+        self.base = {}         # (profile, path) -> marker in its clean copy (as last imported/updated)
+        self.upstream = {}     # (profile, path) -> marker in its source folder now
+        self.srcs = {}         # profile -> its source folder (a home-like folder)
         self.log = []
         self.replaced = set()  # app-saved since the last switch: status 'replaced' is expected
         self.s = Store()
@@ -71,8 +75,22 @@ class Run:
         for p in paths:
             base = (src / "home" / p[2:]) if is_home_path(p) else (src / "home/.config" / p)
             self.write_at(base, p, m := self.mark())
-            self.latest[(name, p)] = m
-        self.s.import_profile(name, src / "home/.config", paths)
+            self.latest[(name, p)] = self.base[(name, p)] = self.upstream[(name, p)] = m
+        self.srcs[name] = src / "home"
+        self.s.import_profile(name, src / "home/.config", paths, source=str(src / "home"),
+                              source_config=".config", source_home=".")
+
+    def src_file(self, name, p):
+        root = self.srcs[name]
+        return self.content_file(root / p[2:] if is_home_path(p) else root / ".config" / p, p)
+
+    def expect_update(self, name):
+        for (n, p), up in self.upstream.items():
+            if n != name or (n, p) not in self.latest:
+                continue
+            if self.latest[(n, p)] == self.base[(n, p)]:
+                self.latest[(n, p)] = up  # you hadn't changed it: upstream's
+            self.base[(n, p)] = up        # otherwise yours stays (changed by you only, or a conflict)
 
     # ---- actions -----------------------------------------------------
     def act(self):
@@ -80,8 +98,9 @@ class Run:
         active = s.active()
         prof = s.get(active)
         names = s.list_profiles()
-        a = r.choices(["use", "crash", "edit", "appsave", "userfile", "undo", "prune", "remove", "import"],
-                      [30, 15, 15, 10, 10, 5, 5, 3, 3])[0]
+        a = r.choices(["use", "crash", "edit", "appsave", "userfile", "undo", "prune", "remove", "import",
+                       "upstream", "update", "crashupdate"],
+                      [30, 15, 15, 10, 10, 5, 5, 3, 3, 10, 8, 4])[0]
         if a == "use":
             t = r.choice(names); self.log.append(f"use {t}"); s.use(t, run_hooks=False); self.replaced.clear()
         elif a == "crash":
@@ -138,6 +157,40 @@ class Run:
                 t = r.choice(cand); self.log.append(f"remove {t}"); s.remove(t)
                 for k in [k for k in self.latest if k[0] == t]:
                     del self.latest[k]
+        elif a == "upstream":  # the dots author changes a file
+            name = r.choice([n for n in names if n in self.srcs] or [None])
+            if name is None:
+                return
+            p = r.choice(s.get(name).paths); m = self.mark()
+            self.log.append(f"upstream {name} {p} -> {m}")
+            f = self.src_file(name, p); f.parent.mkdir(parents=True, exist_ok=True); f.write_text(m)
+            self.upstream[(name, p)] = m
+        elif a == "update":
+            name = r.choice([n for n in names if n in self.srcs] or [None])
+            if name is None:
+                return; self.log.append(f"update {name}")
+            update_profile(s, name, run_hooks=False)
+            if name == active:
+                self.replaced.clear()  # it saved app changes into the profile first
+            self.expect_update(name)
+        elif a == "crashupdate":
+            name = r.choice([n for n in names if n in self.srcs] or [None])
+            if name is None:
+                return
+            if name == active and self.replaced:
+                return  # it would repair the links first; that is covered by "update"
+            at = f"{r.randrange(2)}:{r.choice(['before', 'after'])}"
+            out = subprocess.run([sys.executable, "-m", "dotswitch", "update", name, "--no-hooks"], env={**self.env,
+                                 "DOTSWITCH_TEST_CRASH": at}, capture_output=True, text=True, cwd="/")
+            finish = r.random() < 0.5
+            self.log.append(f"crash update {name} at {at}, recover{' --finish' if finish else ''}")
+            if s.journal() is None and "is up to date" in out.stdout:
+                return  # nothing new upstream: it changed nothing, so there was nothing to crash in
+            if s.journal() is None:
+                raise AssertionError(f"crashed update left no journal: {out.stdout[-300:]} {out.stderr[-500:]}")
+            s.recover(finish=finish, run_hooks=False)
+            if finish:
+                self.expect_update(name)
         elif a == "import":
             t = f"n{self.n}"; self.log.append(f"import {t}"); self.new_profile(t)
 
