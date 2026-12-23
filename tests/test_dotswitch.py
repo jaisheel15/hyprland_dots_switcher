@@ -1109,3 +1109,26 @@ class TestUpdate(TestSources):
                     self.assertIn("-- bottom v2", lua)
                     return
                 self.assertEqual(snapshot(self.store.get("dots").root), before)
+
+
+class TestClosedPipe(FakeHome):
+    def test_reader_going_away_doesnt_break_a_switch(self):
+        self.setup_two()
+        r, w = os.pipe()
+        os.close(r)  # like `dotswitch use other | head -0`
+        p = subprocess.run([sys.executable, "-m", "dotswitch", "use", "other"], cwd=REPO, stdout=w,
+                           stderr=w, env=os.environ.copy(), timeout=60)
+        os.close(w)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.store.active(), "other")
+        self.assertIsNone(self.store.journal())
+
+
+class TestPackaging(unittest.TestCase):
+    def test_versions_match(self):
+        import re
+        import tomllib
+        from dotswitch import __version__
+        py = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
+        pkg = re.search(r"^pkgver=(\S+)$", (REPO / "packaging/aur/PKGBUILD").read_text(), re.M).group(1)
+        self.assertEqual({__version__, py, pkg}, {__version__}, "bump the version in all three places")

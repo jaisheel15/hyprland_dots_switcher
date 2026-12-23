@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .core import DotswitchError, Store, missing_packages, profile_warnings, source_warnings
-from . import deps, menu
+from . import __version__, deps, menu
 from .update import update_profile
 from .sources import clone, detect_layout, is_git_url
 
@@ -27,6 +27,7 @@ def _add_meta_flags(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="dotswitch", description="Switch between Hyprland dotfile setups.")
+    ap.add_argument("--version", action="version", version=f"dotswitch {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list", help="list profiles (* = active)")
@@ -204,7 +205,39 @@ def _menu(store: Store) -> int:
     return 0
 
 
+class _PipeSafe:
+    """Wraps stdout/stderr: if the reader goes away (`dotswitch ... | head -1`), drop further output instead
+    of raising in the middle of a switch."""
+
+    def __init__(self, stream):
+        self._s = stream
+
+    def _broken(self) -> None:
+        try:  # point the fd at /dev/null so the interpreter's final flush is quiet too
+            os.dup2(os.open(os.devnull, os.O_WRONLY), self._s.fileno())
+        except (OSError, ValueError):
+            pass
+
+    def write(self, text):
+        try:
+            return self._s.write(text)
+        except BrokenPipeError:
+            self._broken()
+            return len(text)
+
+    def flush(self):
+        try:
+            self._s.flush()
+        except BrokenPipeError:
+            self._broken()
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
+
+
 def main(argv: list[str] | None = None) -> int:
+    if not isinstance(sys.stdout, _PipeSafe):
+        sys.stdout, sys.stderr = _PipeSafe(sys.stdout), _PipeSafe(sys.stderr)
     args = build_parser().parse_args(argv)
     store = Store()
     try:

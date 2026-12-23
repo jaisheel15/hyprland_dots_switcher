@@ -202,7 +202,8 @@ class Run:
                 p = os.path.join(dp, f)
                 if not os.path.islink(p):
                     try:
-                        out.add(open(p).read())
+                        with open(p) as fh:
+                            out.add(fh.read())
                     except (OSError, UnicodeDecodeError):
                         pass
         return out

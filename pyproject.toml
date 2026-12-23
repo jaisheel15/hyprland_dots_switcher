@@ -1,14 +1,20 @@
 [project]
 name = "dotswitch"
 version = "0.1.0"
-description = "Switch between Hyprland dotfile setups"
+description = "Switch between Hyprland dotfile setups safely, with crash recovery"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+
+[project.urls]
+Homepage = "https://github.com/jaisheel15/hyprland_dots_switcher"
 
 [project.scripts]
 dotswitch = "dotswitch.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

@@ -9,6 +9,12 @@ and its GTK/icon/cursor theme settings, and every step can be recovered after a 
 ## Install
 
 ```bash
+paru -S dotswitch             # from the AUR, once published (or yay -S dotswitch)
+```
+
+Or from this repo:
+
+```bash
 scripts/install.sh            # puts the `dotswitch` command in ~/.local/bin (needs Python 3.11+)
 scripts/install.sh --uninstall
 ```
