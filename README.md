@@ -13,10 +13,11 @@ dotswitch isn't on the AUR yet (new AUR accounts are paused for now), so install
 **Arch and Arch-based distros (CachyOS, EndeavourOS, ...): the ready-made package**
 
 ```bash
-sudo pacman -U https://github.com/jaisheel15/hyprland_dots_switcher/releases/download/v0.1.2/dotswitch-0.1.2-1-any.pkg.tar.zst
+curl -LO https://github.com/jaisheel15/hyprland_dots_switcher/releases/download/v0.1.2/dotswitch-0.1.2-1-any.pkg.tar.zst
+sudo pacman -U dotswitch-0.1.2-1-any.pkg.tar.zst
 ```
 
-It installs like any other package (`sudo pacman -R dotswitch` removes it) and needs only `python` and `git`.
+Download it first: pacman refuses unsigned packages straight from a link. It installs like any other package (`sudo pacman -R dotswitch` removes it) and needs only `python` and `git`.
 It's built for Python 3.14; if `pacman -U` or `dotswitch` complains about Python, build it yourself instead:
 
 **Arch: build the package yourself**
