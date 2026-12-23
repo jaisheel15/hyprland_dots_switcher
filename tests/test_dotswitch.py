@@ -58,6 +58,9 @@ class FakeHome(unittest.TestCase):
         os.environ.pop("DOTSWITCH_HOME", None)
         os.environ.pop("DOTSWITCH_NO_HOOKS", None)
         os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)  # never reload a real Hyprland
+        # Own runtime dir: quickshell/hyprctl lookups must never see the real session.
+        (self.home / "run").mkdir(mode=0o700)
+        os.environ["XDG_RUNTIME_DIR"] = str(self.home / "run")
 
         # A fake Caelestia-style setup, plus a dir we never manage.
         write(self.config / "hypr" / "hyprland.lua", "-- caelestia hypr\n")
@@ -241,6 +244,25 @@ class TestHooks(FakeHome):
         self.assertTrue(self._wait_for(marks / "other-started"))
         self.assertFalse((marks / "caelestia-started").exists())
 
+    def test_leaving_profile_stops_its_quickshells_only(self):
+        import dotswitch.core as core
+        self.setup_two()
+        killed = []
+        fake = [
+            {"id": "a", "pid": 11, "config_path": str(self.config / "caelestia" / "shell.qml")},   # in old profile
+            {"id": "b", "pid": 12, "config_path": str(self.config / "hypr" / "x" / "welcome.qml")},  # in old profile
+            {"id": "c", "pid": 13, "config_path": "/etc/xdg/quickshell/caelestia/shell.qml"},       # system config
+            {"id": "d", "pid": 14, "config_path": str(self.home / "elsewhere" / "shell.qml")},      # unrelated
+        ]
+        orig = core._quickshell_instances, core._kill_quickshell
+        core._quickshell_instances = lambda: fake
+        core._kill_quickshell = killed.append
+        try:
+            self.store.use("other")
+        finally:
+            core._quickshell_instances, core._kill_quickshell = orig
+        self.assertEqual(sorted(killed), [11, 12])
+
     def test_env_disables_hooks(self):
         marks = self.home / "marks"
         marks.mkdir()
@@ -281,3 +303,123 @@ class TestCLI(FakeHome):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCrashRecovery(FakeHome):
+    """Kill the real CLI process with SIGKILL mid-switch (like a power cut), then recover."""
+
+    def cli(self, *args, crash: str | None = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env["DOTSWITCH_NO_HOOKS"] = "1"
+        if crash:
+            env["DOTSWITCH_TEST_CRASH"] = crash
+        return subprocess.run([sys.executable, "-m", "dotswitch", *args], cwd=REPO,
+                              capture_output=True, text=True, env=env)
+
+    def state(self):
+        return snapshot(self.config), snapshot(self.store.profiles_dir), self.store.active()
+
+    def assert_interrupted(self):
+        self.assertIsNotNone(self.store.journal())
+        r = self.cli("use", "caelestia")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("interrupted", r.stderr)
+        self.assertEqual(self.cli("status").returncode, 2)
+
+    def crash_points(self, n_ops):
+        return [f"{i}:{w}" for i in range(n_ops) for w in ("before", "after")]
+
+    def test_use_crash_then_undo(self):
+        self.setup_two()
+        before = self.state()
+        for point in self.crash_points(len(self.store.plan("other"))):
+            with self.subTest(point=point):
+                r = self.cli("use", "other", crash=point)
+                self.assertEqual(r.returncode, -9, r.stderr)
+                self.assert_interrupted()
+                r = self.cli("recover")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIsNone(self.store.journal())
+                self.assertEqual(self.state(), before)
+
+    def test_use_crash_then_finish(self):
+        self.setup_two()
+        before = self.state()
+        for point in self.crash_points(len(self.store.plan("other"))):
+            with self.subTest(point=point):
+                r = self.cli("use", "other", crash=point)
+                self.assertEqual(r.returncode, -9, r.stderr)
+                self.assert_interrupted()
+                r = self.cli("recover", "--finish")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.store.active(), "other")
+                self.assertEqual(self.store.status(), {"hypr": "ok", "waybar": "ok", "kitty": "ok"})
+                self.assertFalse(os.path.lexists(self.config / "caelestia"))
+                # A clean switch back must land exactly where we started.
+                self.assertEqual(self.cli("use", "caelestia").returncode, 0)
+                self.assertEqual(self.state(), before)
+
+    def test_adopt_crash_then_undo_or_finish(self):
+        pristine = self.state()
+        n_ops = 2 * 3  # backup + link per path
+        for point in ["copy"] + self.crash_points(n_ops):
+            for finish in (False, True):
+                with self.subTest(point=point, finish=finish):
+                    r = self.cli("adopt", "caelestia", "hypr", "caelestia", "foot", crash=point)
+                    self.assertEqual(r.returncode, -9, r.stderr)
+                    self.assert_interrupted()
+                    if finish and point == "copy":
+                        r = self.cli("recover", "--finish")
+                        self.assertEqual(r.returncode, 1)  # profile copy never finished: only undo is allowed
+                        self.assertIn("can only be undone", r.stderr)
+                    if finish and point != "copy":
+                        r = self.cli("recover", "--finish")
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertEqual(self.store.status(), {"hypr": "ok", "caelestia": "ok", "foot": "ok"})
+                        self.assertEqual((self.config / "hypr" / "hyprland.lua").read_text(), "-- caelestia hypr\n")
+                        self._unadopt()
+                    else:
+                        r = self.cli("recover")
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(self.state(), pristine)
+
+    def _unadopt(self):
+        """Test helper: put the adopted originals back so the next subtest starts clean."""
+        import shutil
+        for p in ("hypr", "caelestia", "foot"):
+            (self.config / p).unlink()
+            shutil.copytree(self.store.profiles_dir / "caelestia" / "files" / p, self.config / p, symlinks=True)
+        shutil.rmtree(self.store.profiles_dir / "caelestia")
+        self.store.state_file.unlink()
+
+    def test_recover_with_nothing_to_do(self):
+        r = self.cli("recover")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing to recover", r.stderr)
+
+
+class TestWarnings(FakeHome):
+    def test_conf_only_hypr_warns(self):
+        src = self.home / "src" / "classic" / ".config"
+        write(src / "hypr" / "hyprland.conf", "general {\n}\n")
+        r = subprocess.run([sys.executable, "-m", "dotswitch", "import", "classic", str(src), "hypr"],
+                           cwd=REPO, capture_output=True, text=True, env=os.environ.copy())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("only reads the Lua config", r.stderr)
+        r = subprocess.run([sys.executable, "-m", "dotswitch", "import", "lua", str(self.other_src), "hypr"],
+                           cwd=REPO, capture_output=True, text=True, env=os.environ.copy())
+        self.assertNotIn("warning", r.stderr)
+
+    def test_empty_submodule_warns(self):
+        repo = self.home / "src" / "subdots"
+        write(repo / ".gitmodules", '[submodule "x"]\n\tpath = dots/.config/qs/shapes\n\turl = https://example.invalid/x.git\n')
+        write(repo / "dots" / ".config" / "qs" / "shell.qml", "")
+        (repo / "dots" / ".config" / "qs" / "shapes").mkdir()
+        src = repo / "dots" / ".config"
+        r = subprocess.run([sys.executable, "-m", "dotswitch", "import", "sub", str(src), "qs"],
+                           cwd=REPO, capture_output=True, text=True, env=os.environ.copy())
+        self.assertIn("submodule", r.stderr)
+        write(repo / "dots" / ".config" / "qs" / "shapes" / "a.js", "")
+        r = subprocess.run([sys.executable, "-m", "dotswitch", "import", "sub2", str(src), "qs"],
+                           cwd=REPO, capture_output=True, text=True, env=os.environ.copy())
+        self.assertNotIn("submodule", r.stderr)

@@ -12,8 +12,9 @@
 #
 # Your real configs are only ever READ (copied once into the sandbox). The nested session has a
 # different HOME, XDG_RUNTIME_DIR and session bus, so hyprctl, `caelestia shell -k` and quickshell
-# instance lookups only see the nested session. Known leaks: systemd --user and the system bus
-# (polkit, geoclue) are still shared with your real session.
+# instance lookups only see the nested session. systemd --user and the system bus (logind, polkit,
+# geoclue) are still shared, so preview/guard/ shadows loginctl, systemctl, shutdown etc. in PATH and
+# logs what it blocked to guard.log. Programs that talk to logind over D-Bus directly are NOT caught.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,6 +35,9 @@ sandbox_env() {
   echo XDG_STATE_HOME="$SBHOME/.local/state"
   echo XDG_CACHE_HOME="$SBHOME/.cache"
   echo XDG_RUNTIME_DIR="$SBRT"
+  # Guards first in PATH: block lock/suspend/systemd calls that would reach the real session.
+  echo PATH="$REPO/preview/guard:$PATH"
+  echo DOTSWITCH_GUARD_LOG="$SB/guard.log"
 }
 
 unset_session_vars=(-u HYPRLAND_INSTANCE_SIGNATURE -u DBUS_SESSION_BUS_ADDRESS -u DISPLAY
@@ -146,6 +150,13 @@ case "${1:-}" in
   setup) cmd_setup ;;
   reset) cmd_stop; rm -rf "$SB"; echo "preview: sandbox deleted" ;;
   dotswitch) shift; in_sandbox python3 -m dotswitch "$@" ;;
+  import-end4)
+    # Needs the end-4 repo cloned to $SB/src/end4 (shallow clone; its install script is never run).
+    src="$SB/src/end4/dots/.config"
+    [[ -d "$src" ]] || die "clone https://github.com/end-4/dots-hyprland to $SB/src/end4 first"
+    in_sandbox python3 -m dotswitch import end4 "$src" hypr quickshell foot fuzzel kitty matugen wlogout \
+      --package quickshell-git --package matugen --package hypridle \
+      --stop "qs -c ii kill" --start "qs -c ii -n -d" ;;
   run) shift; in_sandbox "$@" ;;
   status)
     echo "sandbox: $SB ($( [[ -d "$SBHOME" ]] && echo exists || echo not created ))"

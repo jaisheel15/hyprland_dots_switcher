@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
-from .core import DotswitchError, Store, missing_packages
+from .core import DotswitchError, Store, missing_packages, profile_warnings, source_warnings
 
 
 def _meta(args) -> dict:
@@ -39,6 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--dry-run", "-n", action="store_true", help="show what would happen")
     p.add_argument("--no-hooks", action="store_true", help="don't run start/stop hooks or hyprctl reload")
+
+    p = sub.add_parser("recover", help="clean up after a switch that was interrupted (crash, power loss)")
+    p.add_argument("--finish", action="store_true", help="complete the interrupted switch instead of undoing it")
+    p.add_argument("--no-hooks", action="store_true", help="don't run start hooks or hyprctl reload")
     return ap
 
 
@@ -53,6 +58,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "current":
             print(store.active() or "(none)")
         elif args.cmd == "status":
+            j = store.journal()
+            if j:
+                print(f"INTERRUPTED: {j['kind']} of {j['profile']!r} stopped after {j['done']}/{len(j['ops'])} steps.")
+                print("  run 'dotswitch recover' to undo it, or 'dotswitch recover --finish' to complete it")
+                return 2
             st = store.status()
             if not st:
                 print("no active profile")
@@ -65,9 +75,16 @@ def main(argv: list[str] | None = None) -> int:
             prof = store.adopt(args.name, args.paths, **_meta(args))
             print(f"adopted {len(prof.paths)} path(s) into profile {prof.name!r}; originals backed up in {store.backups_dir}")
         elif args.cmd == "import":
+            for w in source_warnings(Path(args.source), args.paths):
+                print(f"warning: {w}", file=sys.stderr)
             prof = store.import_profile(args.name, args.source, args.paths, **_meta(args))
             print(f"created profile {prof.name!r} with {len(prof.paths)} path(s)")
+            for w in profile_warnings(prof):
+                print(f"warning: {w}", file=sys.stderr)
         elif args.cmd == "use":
+            store.require_no_journal()
+            for w in profile_warnings(store.get(args.name)):
+                print(f"warning: {w}", file=sys.stderr)
             missing = missing_packages(store.get(args.name))
             if missing:
                 print(f"warning: missing packages: {' '.join(missing)}", file=sys.stderr)
@@ -80,6 +97,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{args.name!r} is already active")
             elif not args.dry_run:
                 print(f"switched to {args.name!r}")
+        elif args.cmd == "recover":
+            print(store.recover(finish=args.finish, run_hooks=not args.no_hooks,
+                                log=lambda s: print(s, file=sys.stderr)))
     except DotswitchError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

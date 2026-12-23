@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Command guard for the nested preview. Put this folder first in PATH inside the sandbox.
+# The nested session shares the system bus (logind) and systemd --user with your real
+# session, so dotfiles that lock, suspend or poke systemd would hit your REAL desktop.
+# This blocks those calls, logs them, and passes harmless ones through.
+name="$(basename "$0")"
+log="${DOTSWITCH_GUARD_LOG:-/dev/stderr}"
+block() { echo "$(date +%T) BLOCKED: $name $*" >> "$log"; exit 0; }
+pass() { exec "/usr/bin/$name" "$@"; }
+
+case "$name" in
+  shutdown|reboot|poweroff|halt) block "$@" ;;
+  loginctl)
+    case " $* " in
+      *" lock-session"*|*" lock-sessions"*|*" unlock-session"*|*" terminate-"*|*" kill-"*|\
+      *" poweroff"*|*" reboot"*|*" suspend"*|*" hibernate"*|*" hybrid-sleep"*|*" suspend-then-hibernate"*) block "$@" ;;
+      *) pass "$@" ;;
+    esac ;;
+  systemctl)
+    # Only read-only queries go through; anything that changes state is blocked.
+    for a in "$@"; do
+      case "$a" in
+        -*) continue ;;
+        status|is-active|is-enabled|is-failed|show|cat|list-units|list-unit-files|list-timers|show-environment) pass "$@" ;;
+        *) block "$@" ;;
+      esac
+    done
+    block "$@" ;;
+  dbus-update-activation-environment)
+    # Allowed for the nested session's private bus, but never with --systemd (shared user manager).
+    args=()
+    for a in "$@"; do [[ "$a" == "--systemd" ]] && { echo "$(date +%T) STRIPPED --systemd: $name $*" >> "$log"; continue; }; args+=("$a"); done
+    exec /usr/bin/dbus-update-activation-environment "${args[@]}" ;;
+  *) block "$@" ;;
+esac

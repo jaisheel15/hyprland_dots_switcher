@@ -15,6 +15,15 @@ python -m dotswitch use other
 python -m dotswitch status
 ```
 
+If dotswitch is killed mid-switch (crash, power cut), the next command refuses to run and tells you to recover:
+
+```bash
+python -m dotswitch recover           # undo the interrupted switch
+python -m dotswitch recover --finish  # or complete it
+```
+
+Every step is an atomic rename/symlink/unlink, and a journal on disk records how far the switch got.
+
 Set `DOTSWITCH_NO_HOOKS=1` to skip start/stop hooks and `hyprctl reload`.
 
 ## Testing (never touches your real ~/.config)
@@ -40,5 +49,24 @@ scripts/preview.sh stop             # close it and everything it started
 scripts/preview.sh reset            # stop + delete the sandbox
 ```
 
-Not isolated: systemd user services and the system bus (polkit, geoclue) are shared with your real session.
+Not isolated: systemd user services and the system bus (logind, polkit, geoclue) are shared with your real session.
+So the preview puts `preview/guard/` first in PATH: it blocks `loginctl lock-session`, `systemctl suspend`,
+`shutdown` and similar, strips `--systemd` from `dbus-update-activation-environment`, and logs what it blocked to
+`~/.cache/dotswitch-preview/guard.log`. Programs that call logind over D-Bus directly are not caught.
+
+Trying end-4's dots (shallow clone with its submodule; its install script is never run):
+
+```bash
+git clone --depth 1 --recurse-submodules https://github.com/end-4/dots-hyprland ~/.cache/dotswitch-preview/src/end4
+scripts/preview.sh import-end4
+scripts/preview.sh dotswitch use end4
+```
+
+### Things learned from real dots
+
+- Hyprland 0.5x only reads `hyprland.lua`. With only `hyprland.conf` it silently writes and loads its own default
+  Lua config. `import` and `use` warn about this.
+- Dotfiles can use git submodules; a clone without them gives empty folders. `import` warns about this.
+- Shells like end-4's start more than one quickshell instance. When leaving a profile, dotswitch also stops every
+  quickshell instance whose config lives in that profile (only instances of the current session).
 Keys like SUPER are usually grabbed by your real Hyprland, so drive the preview with `preview.sh` from a normal terminal.

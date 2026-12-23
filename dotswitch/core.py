@@ -14,10 +14,12 @@ profile's files/ dir, so edits made while using it land in the profile itself.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 import tomllib
@@ -31,6 +33,10 @@ UNSCOPED_KILL = re.compile(r"\b(pkill|killall)\b")
 
 class DotswitchError(Exception):
     pass
+
+
+class RollbackIncomplete(DotswitchError):
+    """In-process rollback failed part-way; the journal is kept so `recover` can finish the job."""
 
 
 def config_home() -> Path:
@@ -134,6 +140,17 @@ class Op:
     target: Path | None = None  # link target (for unlink: the old one)
     backup_to: Path | None = None
 
+    def to_dict(self) -> dict:
+        return {"kind": self.kind, "dest": str(self.dest),
+                "target": str(self.target) if self.target else None,
+                "backup_to": str(self.backup_to) if self.backup_to else None}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Op":
+        return cls(d["kind"], Path(d["dest"]),
+                   Path(d["target"]) if d.get("target") else None,
+                   Path(d["backup_to"]) if d.get("backup_to") else None)
+
     def describe(self) -> str:
         if self.kind == "unlink":
             return f"remove link {self.dest} -> {self.target}"
@@ -148,6 +165,7 @@ class Store:
         self.config = Path(config) if config else config_home()
         # Test seam: called with the op index before each op runs.
         self.before_op: Callable[[int, Op], None] | None = None
+        self._journal: dict | None = None
 
     # ---- layout -------------------------------------------------------
     @property
@@ -205,8 +223,7 @@ class Store:
             d = self.backups_dir / f"{stamp}-{label}-{n}"
         return d
 
-    def _create_profile(self, name: str, paths: list[str], src_root: Path, **meta) -> Profile:
-        """Copy src_root/<path> for each path into a new profile (staged, then renamed)."""
+    def _precheck_create(self, name: str, paths: list[str], src_root: Path) -> list[str]:
         self._check_name(name)
         paths = [validate_rel_path(p) for p in paths]
         if not paths:
@@ -221,7 +238,12 @@ class Store:
                 raise DotswitchError(f"{src} does not exist")
             if src.is_symlink() and self._points_into_store(src):
                 raise DotswitchError(f"{src} is already managed by dotswitch")
+        return paths
 
+    def _create_profile(self, name: str, paths: list[str], src_root: Path, **meta) -> Profile:
+        """Copy src_root/<path> for each path into a new profile (staged, then renamed)."""
+        paths = self._precheck_create(name, paths, src_root)
+        final = self.profiles_dir / name
         staging = self.profiles_dir / f".{name}.staging"
         if staging.exists():
             shutil.rmtree(staging)
@@ -235,6 +257,8 @@ class Store:
                     shutil.copy2(src, dst, follow_symlinks=False)
             prof = Profile(name=name, root=staging, paths=paths, **meta)
             prof.save()
+            if _test_crash_point() == (-1, "copy"):
+                os.kill(os.getpid(), signal.SIGKILL)
             os.rename(staging, final)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
@@ -251,29 +275,38 @@ class Store:
 
         Originals are moved to backups/, then replaced by symlinks into the profile.
         """
+        self.require_no_journal()
         if self.active():
             raise DotswitchError(
                 f"profile {self.active()!r} is already active; adopt is for the first, unmanaged setup. "
                 "Use 'import' for additional profiles."
             )
-        prof = self._create_profile(name, paths, self.config, **meta)
-        # Now swap originals for links, using the same rollback machinery as `use`.
+        paths = self._precheck_create(name, paths, self.config)
+        files = self.profiles_dir / name / "files"
         bdir = self._new_backup_dir(f"adopt-{name}")
         ops: list[Op] = []
-        for p in prof.paths:
+        for p in paths:
             dest = self.config / p
             ops.append(Op("backup", dest, backup_to=bdir / p))
-            ops.append(Op("link", dest, target=prof.files_dir / p))
+            ops.append(Op("link", dest, target=files / p))
+        # Journal first: a crash while copying or linking is then recoverable.
+        self._journal_begin("adopt", name, previous=None, ops=ops)
         try:
+            prof = self._create_profile(name, paths, self.config, **meta)
             self._run_ops(ops)
+        except RollbackIncomplete:
+            raise  # keep the journal and the profile copy for `recover`
         except BaseException:
-            shutil.rmtree(prof.root, ignore_errors=True)
+            shutil.rmtree(self.profiles_dir / name, ignore_errors=True)
+            self._journal_clear()
             raise
         self._set_active(name)
+        self._journal_clear()
         return prof
 
     # ---- switching ----------------------------------------------------
     def plan(self, name: str) -> list[Op]:
+        self.require_no_journal()
         target = self.get(name)
         cur_name = self.active()
         current = self.get(cur_name) if cur_name and cur_name in self.list_profiles() else None
@@ -327,10 +360,19 @@ class Store:
                     log("  warning: pkill/killall match by name across ALL your sessions (including a "
                         "nested preview); prefer the shell's own stop command, e.g. 'caelestia shell -k'")
                 _run_hook(cmd, wait=True, log=log)
+            # Hooks often stop only the main shell; catch every other quickshell instance (popups,
+            # welcome screens) whose config lives in the profile we're leaving. Must run before the
+            # links change, while ~/.config paths still resolve into the old profile.
+            self._stop_profile_quickshells(current, log)
 
+        if ops:
+            self._journal_begin("use", name, previous=cur_name, ops=ops)
         try:
             self._run_ops(ops)
+        except RollbackIncomplete:
+            raise
         except BaseException:
+            self._journal_clear()
             # Files are back as they were; bring the old shell back too.
             if run_hooks and switching:
                 for cmd in current.start:
@@ -338,57 +380,153 @@ class Store:
             raise
 
         self._set_active(name)
+        self._journal_clear()
 
-        if run_hooks:
-            if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
-                log("hyprctl reload")
-                _run_hook("hyprctl reload", wait=True, log=log)
-            if switching or ops:
-                for cmd in target.start:
-                    log(f"start hook: {cmd}")
-                    _run_hook(cmd, wait=False, log=log)
+        if run_hooks and (switching or ops):
+            self._enter_hooks(target, log)
         return ops
 
+    def _stop_profile_quickshells(self, prof: Profile, log: Callable[[str], None]) -> None:
+        roots = [os.path.realpath(prof.files_dir)] + [os.path.abspath(self.config / p) for p in prof.paths]
+
+        def inside(path: str) -> bool:
+            return any(path == r or path.startswith(r + os.sep) for r in roots)
+
+        for inst in _quickshell_instances():
+            cp = str(inst.get("config_path", ""))
+            if cp and (inside(os.path.realpath(cp)) or inside(os.path.abspath(cp))):
+                log(f"stopping quickshell instance {inst.get('id')} ({cp})")
+                _kill_quickshell(int(inst["pid"]))
+
+    @staticmethod
+    def _enter_hooks(prof: Profile, log: Callable[[str], None]) -> None:
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            log("hyprctl reload")
+            _run_hook("hyprctl reload", wait=True, log=log)
+        for cmd in prof.start:
+            log(f"start hook: {cmd}")
+            _run_hook(cmd, wait=False, log=log)
+
+    # ---- journal & recovery --------------------------------------------
+    # Every op is atomic (rename, symlink, unlink on one filesystem), and the journal on disk
+    # records the full op list plus how many ops completed. After a crash (power loss, SIGKILL)
+    # at most one op is in doubt, and `_is_applied` can tell from the filesystem whether it ran.
+
+    @property
+    def journal_file(self) -> Path:
+        return self.root / "journal.json"
+
+    def journal(self) -> dict | None:
+        try:
+            return json.loads(self.journal_file.read_text())
+        except FileNotFoundError:
+            return None
+
+    def require_no_journal(self) -> None:
+        j = self.journal()
+        if j:
+            raise DotswitchError(
+                f"an earlier {j['kind']} of {j['profile']!r} was interrupted "
+                f"({j['done']}/{len(j['ops'])} steps done). Run 'dotswitch recover' to undo it, "
+                f"or 'dotswitch recover --finish' to complete it."
+            )
+
+    def _journal_write(self) -> None:
+        assert self._journal is not None
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self.journal_file.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            json.dump(self._journal, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.journal_file)
+        _fsync_dir(self.root)
+
+    def _journal_begin(self, kind: str, profile: str, previous: str | None, ops: list[Op]) -> None:
+        self._journal = {"kind": kind, "profile": profile, "previous": previous,
+                         "ops": [op.to_dict() for op in ops], "done": 0}
+        self._journal_write()
+
+    def _journal_clear(self) -> None:
+        self._journal = None
+        if self.journal_file.exists():
+            self.journal_file.unlink()
+            _fsync_dir(self.root)
+
     def _run_ops(self, ops: list[Op]) -> None:
+        crash_at = _test_crash_point()
         done: list[Op] = []
         try:
             for i, op in enumerate(ops):
                 if self.before_op:
                     self.before_op(i, op)
-                if op.kind == "unlink":
-                    op.dest.unlink()
-                elif op.kind == "backup":
-                    assert op.backup_to is not None
-                    op.backup_to.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(op.dest), str(op.backup_to))
-                elif op.kind == "link":
-                    assert op.target is not None
-                    op.dest.parent.mkdir(parents=True, exist_ok=True)
-                    os.symlink(op.target, op.dest)
-                else:
-                    raise AssertionError(op.kind)
+                if crash_at == (i, "before"):
+                    os.kill(os.getpid(), signal.SIGKILL)
+                _apply(op)
+                if crash_at == (i, "after"):
+                    os.kill(os.getpid(), signal.SIGKILL)
                 done.append(op)
+                if self._journal is not None:
+                    self._journal["done"] = i + 1
+                    self._journal_write()
         except BaseException as e:
             errors = self._undo(done)
             msg = f"switch failed at step {len(done) + 1} ({e}); rolled back {len(done)} step(s)"
             if errors:
-                msg += "; ROLLBACK INCOMPLETE: " + "; ".join(errors)
+                raise RollbackIncomplete(
+                    msg + "; ROLLBACK INCOMPLETE: " + "; ".join(errors) + ". Run 'dotswitch recover'."
+                ) from e
             raise DotswitchError(msg) from e
 
     @staticmethod
-    def _undo(done: list[Op]) -> list[str]:
+    def _undo(ops: list[Op]) -> list[str]:
+        """Revert ops in reverse, skipping any that turn out not to be applied (safe to re-run)."""
         errors = []
-        for op in reversed(done):
+        for op in reversed(ops):
             try:
-                if op.kind == "unlink":
-                    os.symlink(op.target, op.dest)
-                elif op.kind == "backup":
-                    shutil.move(str(op.backup_to), str(op.dest))
-                elif op.kind == "link":
-                    op.dest.unlink()
+                if _is_applied(op):
+                    _revert(op)
             except OSError as e:
                 errors.append(f"{op.describe()}: {e}")
         return errors
+
+    def recover(self, finish: bool = False, run_hooks: bool = True,
+                log: Callable[[str], None] = lambda s: None) -> str:
+        j = self.journal()
+        if not j:
+            raise DotswitchError("nothing to recover")
+        run_hooks = run_hooks and not hooks_disabled()
+        ops = [Op.from_dict(d) for d in j["ops"]]
+        k = min(j["done"], len(ops))
+        name, prev = j["profile"], j["previous"]
+
+        if finish:
+            if j["kind"] == "adopt" and not (self.profiles_dir / name / "profile.toml").is_file():
+                raise DotswitchError("the profile copy never finished, so this can only be undone: run 'dotswitch recover'")
+            self._journal = j
+            for i in range(k, len(ops)):
+                if not _is_applied(ops[i]):
+                    _apply(ops[i])
+                self._journal["done"] = i + 1
+                self._journal_write()
+            self._set_active(name)
+            self._journal_clear()
+            if run_hooks:
+                self._enter_hooks(self.get(name), log)
+            return f"finished {j['kind']} of {name!r}; it is now active"
+
+        # Undo: ops before k completed; op k may or may not have.
+        errors = self._undo(ops[: k + 1])
+        if errors:
+            raise DotswitchError("recover incomplete (journal kept, safe to re-run): " + "; ".join(errors))
+        if j["kind"] == "adopt":
+            shutil.rmtree(self.profiles_dir / name, ignore_errors=True)
+            shutil.rmtree(self.profiles_dir / f".{name}.staging", ignore_errors=True)
+        self._set_active(prev)
+        self._journal_clear()
+        if run_hooks and prev and prev in self.list_profiles():
+            self._enter_hooks(self.get(prev), log)
+        return f"undid interrupted {j['kind']} of {name!r}; " + (f"back on {prev!r}" if prev else "nothing is managed")
 
     # ---- inspection ---------------------------------------------------
     def status(self) -> dict[str, str]:
@@ -409,6 +547,37 @@ class Store:
         return out
 
 
+def profile_warnings(prof: Profile) -> list[str]:
+    """Problems that won't stop a switch but will make the profile not work as expected."""
+    out = []
+    hypr = prof.files_dir / "hypr"
+    if "hypr" in prof.paths and (hypr / "hyprland.conf").exists() and not (hypr / "hyprland.lua").exists():
+        out.append(
+            "hypr/ has hyprland.conf but no hyprland.lua. Hyprland 0.5x+ only reads the Lua config: "
+            "it will ignore hyprland.conf and write its own default hyprland.lua instead"
+        )
+    return out
+
+
+def source_warnings(src_root: Path, paths: list[str]) -> list[str]:
+    """Check an import source for git submodules that were never fetched (they show up as empty dirs)."""
+    src_root = Path(os.path.abspath(src_root))
+    repo = next((d for d in [src_root, *src_root.parents] if (d / ".gitmodules").is_file()), None)
+    if repo is None:
+        return []
+    out = []
+    for line in (repo / ".gitmodules").read_text().splitlines():
+        key, _, val = line.strip().partition("=")
+        if key.strip() != "path":
+            continue
+        sub = repo / val.strip()
+        inside = any(sub == src_root / p or (src_root / p) in sub.parents for p in paths)
+        if inside and (not sub.is_dir() or not any(sub.iterdir())):
+            out.append(f"git submodule {val.strip()!r} is empty; run 'git submodule update --init' in {repo} "
+                       "and import again, or this profile will be missing files")
+    return out
+
+
 def missing_packages(prof: Profile) -> list[str]:
     if not prof.packages or not shutil.which("pacman"):
         return []
@@ -418,6 +587,25 @@ def missing_packages(prof: Profile) -> list[str]:
         if r.returncode != 0:
             missing.append(pkg)
     return missing
+
+
+def _quickshell_instances() -> list[dict]:
+    """Quickshell instances of *this* session (quickshell keys its registry on XDG_RUNTIME_DIR)."""
+    if not shutil.which("qs"):
+        return []
+    try:
+        r = subprocess.run(["qs", "list", "--all", "-j"], capture_output=True, text=True, timeout=10)
+        data = json.loads(r.stdout or "[]")
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _kill_quickshell(pid: int) -> None:
+    try:
+        subprocess.run(["qs", "kill", "--pid", str(pid)], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def _run_hook(cmd: str, wait: bool, log: Callable[[str], None]) -> None:
@@ -431,3 +619,79 @@ def _run_hook(cmd: str, wait: bool, log: Callable[[str], None]) -> None:
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         log(f"  hook failed: {e}")
+
+
+# ---- atomic filesystem ops ---------------------------------------------------
+
+def _readlink(p: Path) -> Path | None:
+    return Path(os.readlink(p)) if p.is_symlink() else None
+
+
+def _is_applied(op: Op) -> bool:
+    """Look at the filesystem and say whether `op` has taken effect."""
+    if op.kind == "unlink":
+        return _readlink(op.dest) != op.target
+    if op.kind == "backup":
+        assert op.backup_to is not None
+        return os.path.lexists(op.backup_to) and not os.path.lexists(op.dest)
+    if op.kind == "link":
+        return _readlink(op.dest) == op.target
+    raise AssertionError(op.kind)
+
+
+def _apply(op: Op) -> None:
+    if op.kind == "unlink":
+        op.dest.unlink()
+    elif op.kind == "backup":
+        assert op.backup_to is not None
+        op.backup_to.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(op.dest, op.backup_to)  # atomic; never a half-copied move
+        except OSError as e:
+            if e.errno == errno.EXDEV:
+                raise DotswitchError(
+                    f"{op.dest} and the dotswitch store are on different filesystems; "
+                    "set DOTSWITCH_HOME to a folder on the same one"
+                ) from None
+            raise
+    elif op.kind == "link":
+        assert op.target is not None
+        op.dest.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(op.target, op.dest)
+    else:
+        raise AssertionError(op.kind)
+    _fsync_dir(op.dest.parent)
+
+
+def _revert(op: Op) -> None:
+    if op.kind == "unlink":
+        assert op.target is not None
+        os.symlink(op.target, op.dest)
+    elif op.kind == "backup":
+        assert op.backup_to is not None
+        os.rename(op.backup_to, op.dest)
+    elif op.kind == "link":
+        op.dest.unlink()
+    _fsync_dir(op.dest.parent)
+
+
+def _fsync_dir(d: Path) -> None:
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _test_crash_point() -> tuple[int, str] | None:
+    """Test seam: DOTSWITCH_TEST_CRASH="<op index>:<before|after>" SIGKILLs the process there."""
+    v = os.environ.get("DOTSWITCH_TEST_CRASH")
+    if not v:
+        return None
+    if v == "copy":
+        return -1, "copy"
+    i, _, when = v.partition(":")
+    return int(i), when or "before"
