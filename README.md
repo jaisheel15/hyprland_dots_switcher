@@ -8,16 +8,37 @@ and its GTK/icon/cursor theme settings, and every step can be recovered after a 
 
 ## Install
 
+dotswitch isn't on the AUR yet (new AUR accounts are paused for now), so install it one of these ways.
+
+**Arch and Arch-based distros (CachyOS, EndeavourOS, ...): the ready-made package**
+
 ```bash
-paru -S dotswitch             # from the AUR, once published (or yay -S dotswitch)
+sudo pacman -U https://github.com/jaisheel15/hyprland_dots_switcher/releases/download/v0.1.2/dotswitch-0.1.2-1-any.pkg.tar.zst
 ```
 
-Or from this repo:
+It installs like any other package (`sudo pacman -R dotswitch` removes it) and needs only `python` and `git`.
+It's built for Python 3.14; if `pacman -U` or `dotswitch` complains about Python, build it yourself instead:
+
+**Arch: build the package yourself**
 
 ```bash
+git clone https://github.com/jaisheel15/hyprland_dots_switcher
+cd hyprland_dots_switcher/packaging/aur
+makepkg -si                   # downloads the release, runs the tests, installs with pacman
+```
+
+**Any distro: just for your user**
+
+```bash
+git clone https://github.com/jaisheel15/hyprland_dots_switcher
+cd hyprland_dots_switcher
 scripts/install.sh            # puts the `dotswitch` command in ~/.local/bin (needs Python 3.11+)
 scripts/install.sh --uninstall
 ```
+
+Make sure `~/.local/bin` is in your `PATH`. Run `scripts/install.sh` again after a `git pull` to update.
+
+Once it's on the AUR, `paru -S dotswitch` (or `yay -S dotswitch`) will work too.
 
 ## Use
 
