@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -112,17 +113,27 @@ def _print_autostart(store: Store, prof) -> None:
 
 def _import(store: Store, args) -> int:
     store._check_name(args.name)
-    if args.name in store.list_profiles():
+    if args.name in store.list_profiles() and not args.detect_only:
         raise DotswitchError(f"profile {args.name!r} already exists")
-    if is_git_url(args.source):
-        where = store.root / "sources" / args.name
-        print(f"cloning {args.source} (shallow, with submodules)...", file=sys.stderr)
-        clone(args.source, where, args.ref)
-        root = where
-    else:
-        root = Path(args.source).expanduser()
-        if not root.is_dir():
-            raise DotswitchError(f"{root} is not a folder")
+    if not is_git_url(args.source):
+        return _import_from(store, args, Path(args.source).expanduser(), cloned=False)
+    # A git source: clone into a scratch name, keep it only if the profile gets made.
+    where = store.root / "sources" / (f".{args.name}.detect" if args.detect_only else args.name)
+    print(f"cloning {args.source} (shallow, with submodules)...", file=sys.stderr)
+    clone(args.source, where, args.ref)
+    done = False
+    try:
+        rc = _import_from(store, args, where, cloned=True)
+        done = not args.detect_only
+        return rc
+    finally:
+        if not done:
+            shutil.rmtree(where, ignore_errors=True)
+
+
+def _import_from(store: Store, args, root: Path, cloned: bool) -> int:
+    if not cloned and not root.is_dir():
+        raise DotswitchError(f"{root} is not a folder")
 
     if args.home_source or (args.paths and not is_git_url(args.source)):
         # Explicit paths in a local folder: the folder is the config root, as given.
@@ -375,4 +386,12 @@ def main(argv: list[str] | None = None) -> int:
     except DotswitchError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        j = store.journal()
+        if j:
+            print(f"\nstopped. The {j['kind']} of {j['profile']!r} was interrupted: run 'dotswitch recover' to undo "
+                  "it, or 'dotswitch recover --finish' to complete it", file=sys.stderr)
+        else:
+            print("\nstopped (nothing was left half-done)", file=sys.stderr)
+        return 130
     return 0

@@ -324,7 +324,9 @@ class Store:
         self._check_name(name)
         root = self.profiles_dir / name
         if not root.is_dir():
-            raise DotswitchError(f"no such profile: {name!r}")
+            have = self.list_profiles()
+            raise DotswitchError(f"no profile named {name!r}" + (f" (you have: {', '.join(have)})" if have else "")
+                                 + ". Make one with 'dotswitch import' (or 'dotswitch adopt' for your current setup)")
         return Profile.load(root)
 
     def _state(self) -> dict:

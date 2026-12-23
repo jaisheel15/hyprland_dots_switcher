@@ -302,7 +302,7 @@ class TestCLI(FakeHome):
             self.assertIn("aren't installed: definitely-not-a-pkg", r.stderr)
         r = self.run_cli("use", "ghost")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("no such profile", r.stderr)
+        self.assertIn("no profile named", r.stderr)
 
 
 if __name__ == "__main__":
@@ -691,6 +691,42 @@ class TestSources(FakeHome):
 
         with self.assertRaises(DotswitchError):
             detect_layout(self.make_repo("nohypr", {"README.md": ""}))
+
+    def test_detect_only_and_failed_imports_leave_no_download(self):
+        repo = self.make_repo("dots", {"hypr/hyprland.lua": "--\n", "foot/foot.ini": ""})
+        sources = self.store.root / "sources"
+        r = self.cli("import", "dots", f"file://{repo}", "--detect-only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("paths (2): foot hypr", r.stdout)
+        self.assertEqual(list(sources.iterdir()) if sources.exists() else [], [], "detect-only left its clone")
+        r = self.cli("import", "dots", f"file://{repo}", "--skip", "hypr", "--skip", "foot")  # nothing left
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(list(sources.iterdir()), [], "a failed import left its clone")
+        r = self.cli("import", "dots", f"file://{repo}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p.name for p in sources.iterdir()], ["dots"])  # kept for `update`
+        # Checking again under a name that exists works, and leaves the real clone alone.
+        r = self.cli("import", "dots", f"file://{repo}", "--detect-only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p.name for p in sources.iterdir()], ["dots"])
+        self.assertIn("already exists", self.cli("import", "dots", f"file://{repo}").stderr)
+
+    def test_missing_profile_and_ctrl_c_messages(self):
+        self.store.adopt("caelestia", ["hypr"])
+        r = self.cli("deps", "antiquity")
+        self.assertIn("no profile named 'antiquity' (you have: caelestia)", r.stderr)
+        self.assertIn("dotswitch import", r.stderr)
+        import contextlib, io
+        import dotswitch.cli as cli
+        old = cli.Store.list_profiles
+        cli.Store.list_profiles = lambda self: (_ for _ in ()).throw(KeyboardInterrupt)
+        self.addCleanup(setattr, cli.Store, "list_profiles", old)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.main(["list"])
+        self.assertEqual(rc, 130)
+        self.assertIn("stopped (nothing was left half-done)", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
 
     def test_import_from_git_url(self):
         repo = self.make_repo("end4", {
