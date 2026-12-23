@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .core import DotswitchError, Store, missing_packages, profile_warnings, source_warnings
-from . import __version__, deps, menu
+from . import shared, __version__, deps, menu
 from .update import update_profile
 from .sources import clone, detect_layout, is_git_url
 
@@ -86,6 +86,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("autostart", help="show a profile's session programs")
     p.add_argument("name")
     p.add_argument("--detect", action="store_true", help="re-detect them from its Hyprland config and save")
+
+    p = sub.add_parser("shared", help="Hyprland settings of yours that every profile loads (monitors, input, "
+                                      "your own keybinds)")
+    p.add_argument("action", nargs="?", choices=["on", "off"],
+                   help="on: create ~/.config/dotswitch/hyprland.lua and make every profile load it; "
+                        "off: stop loading it (the file is kept). Without: show where things stand")
+    p.add_argument("--no-hooks", action="store_true", help="don't run hyprctl reload")
 
     p = sub.add_parser("recover", help="clean up after a switch that was interrupted (crash, power loss)")
     p.add_argument("--finish", action="store_true", help="complete the interrupted switch instead of undoing it")
@@ -265,6 +272,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{len(aside)} of your own path(s) are set aside; they come back when no profile owns them:")
                 for d, b in sorted(aside.items()):
                     print(f"  {d}  (in {b})")
+            if store.shared_enabled():
+                print(f"shared settings: on ({store.shared_path})")
             return 0 if all(s == "ok" for s in st.values()) else 1
         elif args.cmd == "adopt":
             prof = store.adopt(args.name, args.paths, **_meta(args))
@@ -343,6 +352,23 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "autostart":
             prof = store.redetect_autostart(args.name) if args.detect else store.get(args.name)
             _print_autostart(store, prof)
+        elif args.cmd == "shared":
+            if args.action:
+                changed = store.set_shared(args.action == "on", run_hooks=not args.no_hooks,
+                                           log=lambda s: print(s, file=sys.stderr))
+                if not changed:
+                    print("no profile needed changing")
+            on = store.shared_enabled()
+            print(f"shared settings: {'on' if on else 'off'}  ({store.shared_path}"
+                  + ("" if store.shared_path.exists() else ", doesn't exist yet") + ")")
+            for name in store.list_profiles():
+                loads = shared.loads_it(store.get(name).files_dir)
+                print(f"  {name}: " + ("no Lua hyprland.lua, can't load it" if loads is None
+                                      else "loads it" if loads else "doesn't load it"))
+            if on and not args.action:
+                print("edit the file, then 'hyprctl reload'. With HyprMod, point its config file at it to manage it there")
+            elif not on:
+                print("turn on with: dotswitch shared on")
         elif args.cmd == "recover":
             print(store.recover(finish=args.finish, run_hooks=not args.no_hooks,
                                 log=lambda s: print(s, file=sys.stderr)))

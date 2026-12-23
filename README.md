@@ -63,6 +63,24 @@ The old version of the profile is kept in backups, and `recover` handles a crash
 profiles imported from git or from a folder (it re-reads the folder). Running programs keep their old settings
 until they reload: switch away and back to restart them.
 
+### Settings shared by every profile
+
+A profile owns all of `~/.config/hypr`, so your own Hyprland settings (monitor resolution and scale, touchpad,
+cursor, your keybinds) would otherwise stay with whichever setup you made them in. Put them in one file that
+every profile loads:
+
+```bash
+dotswitch shared on     # creates ~/.config/dotswitch/hyprland.lua; every profile loads it
+dotswitch shared        # where things stand
+dotswitch shared off    # stop loading it (the file is kept)
+```
+
+dotswitch adds a marked block at the end of each profile's `hyprland.lua` that loads the file (if it exists), so
+your settings apply last and win over the setup's defaults. New imports get the block too, `dotswitch update`
+merges without it, and `off` removes it again. Keep setup-specific things in the setup: a bind that opens one
+shell's launcher means nothing in another. HyprMod can manage the file: point its config file at it
+(`dconf write /io/github/bluemancz/hyprmod/config-path "'$HOME/.config/dotswitch/hyprland.lua'"`).
+
 ### What a profile owns
 
 - Paths in `~/.config` (`hypr`, `quickshell`, `starship.toml`) and anywhere in home with `~/`

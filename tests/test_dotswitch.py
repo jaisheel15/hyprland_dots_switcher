@@ -827,6 +827,79 @@ class TestDeps(FakeHome):
         self.assertTrue(d)
 
 
+class TestShared(FakeHome):
+    def lua_of(self, name):
+        return (self.store.get(name).stored("hypr") / "hyprland.lua").read_text()
+
+    def test_on_and_off(self):
+        self.setup_two()
+        before = {n: self.lua_of(n) for n in ("caelestia", "other")}
+        upstream = snapshot(self.store.get("other").upstream_dir)
+        self.assertEqual(self.store.set_shared(True, run_hooks=False), ["caelestia", "other"])
+        self.assertTrue(self.store.shared_path.read_text().startswith("-- Your Hyprland settings"))
+        q = f'dofile("{self.store.shared_path}")'
+        for n in ("caelestia", "other"):
+            lua = self.lua_of(n)
+            self.assertTrue(lua.startswith(before[n]), "the profile's own config changed")
+            self.assertIn(q, lua.splitlines()[-2])  # loaded last, so your settings win
+        self.assertEqual(snapshot(self.store.get("other").upstream_dir), upstream)  # clean copy untouched
+        self.assertEqual(self.store.set_shared(True, run_hooks=False), [])  # idempotent
+        self.store.use("other", run_hooks=False)
+        self.assertIn(q, (self.config / "hypr" / "hyprland.lua").read_text())
+        self.assertIn("shared settings: on", self.cli_out("status"))
+
+        self.assertEqual(self.store.set_shared(False, run_hooks=False), ["caelestia", "other"])
+        self.assertEqual({n: self.lua_of(n) for n in before}, before)  # exactly as before
+        self.assertTrue(self.store.shared_path.exists(), "off must keep your file")
+        self.store.use("caelestia", run_hooks=False)
+        self.assertEqual(self.lua_of("caelestia"), before["caelestia"])  # off stays off on the next switch
+
+    def cli_out(self, *args):
+        r = subprocess.run([sys.executable, "-m", "dotswitch", *args], cwd=REPO, capture_output=True, text=True,
+                           env=os.environ.copy())
+        return r.stdout + r.stderr
+
+    def test_new_profiles_load_it_and_missing_ones_get_it_on_use(self):
+        self.store.adopt("caelestia", ["hypr", "caelestia", "foot"])
+        self.store.set_shared(True, run_hooks=False)
+        self.store.import_profile("other", self.other_src, ["hypr", "waybar", "kitty"])
+        self.assertIn("dotswitch shared settings", self.lua_of("other"))
+        self.assertNotIn("dotswitch shared settings",
+                         (self.store.get("other").upstream_dir / "hypr" / "hyprland.lua").read_text())
+        # Loader lost (e.g. you rewrote the file): the next switch puts it back.
+        lua = self.store.get("other").stored("hypr") / "hyprland.lua"
+        lua.write_text("-- rewritten\n")
+        self.store.use("other", run_hooks=False)
+        self.assertIn("dotswitch shared settings", lua.read_text())
+        out = self.cli_out("shared")
+        self.assertIn("caelestia: loads it", out)
+        self.assertIn("other: loads it", out)
+
+    def test_profile_without_lua_config(self):
+        write(self.home / "w" / "waybar" / "config", "{}\n")
+        self.store.import_profile("bar", self.home / "w", ["waybar"])
+        self.assertEqual(self.store.set_shared(True, run_hooks=False), [])
+        self.assertIn("bar: no Lua hyprland.lua", self.cli_out("shared"))
+
+    def test_config_dir_is_reserved(self):
+        write(self.config / "dotswitch" / "hyprland.lua", "-- mine\n")
+        with self.assertRaises(DotswitchError):
+            self.store.adopt("x", ["dotswitch"])
+
+    @unittest.skipUnless(shutil.which("lua") or shutil.which("luajit"), "no lua interpreter")
+    def test_loader_runs_and_tolerates_a_missing_file(self):
+        self.setup_two()
+        self.store.set_shared(True, run_hooks=False)
+        lua = shutil.which("lua") or shutil.which("luajit")
+        entry = self.config / "hypr" / "hyprland.lua"
+        self.store.shared_path.write_text('shared_loaded = "yes"\n')
+        r = subprocess.run([lua, "-e", f'dofile("{entry}") print(shared_loaded)'], capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "yes", r.stderr)
+        self.store.shared_path.unlink()  # deleted by hand: the setup must still load
+        r = subprocess.run([lua, "-e", f'dofile("{entry}") print(shared_loaded)'], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "nil"), r.stderr)
+
+
 class TestHousekeeping(FakeHome):
     def test_undo(self):
         self.setup_two()
@@ -1089,6 +1162,21 @@ class TestUpdate(TestSources):
 
         # Next upstream change applies on top of the merged state (the clean copy moved forward).
         (self.home / ".local/state/x/a.json").write_text('{"v": 2}\n')  # you resolve the conflict
+        r = self.cli("update", "dots")
+        self.assertIn("is up to date", r.stdout)
+
+    def test_update_with_shared_settings_on(self):
+        self.setup_repo()
+        self.store.set_shared(True, run_hooks=False)
+        r = self.cli("update", "dots")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Upstream changed the last line; the loader at the end must not turn that into a conflict.
+        self.assertIn("merged   hypr/hyprland.lua", r.stdout)
+        lua = (self.config / "hypr/hyprland.lua").read_text()
+        self.assertIn("-- bottom v2", lua)
+        self.assertIn("-- top (mine)", lua)
+        self.assertIn(f'dofile("{self.store.shared_path}")', lua.splitlines()[-2])
+        self.assertNotIn("dotswitch", (self.store.get("dots").upstream_dir / "hypr/hyprland.lua").read_text())
         r = self.cli("update", "dots")
         self.assertIn("is up to date", r.stdout)
 

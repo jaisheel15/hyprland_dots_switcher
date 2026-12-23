@@ -24,6 +24,7 @@ from typing import Callable
 
 from .core import (HOME_PREFIX, DotswitchError, Op, Profile, Store, _check_no_overlap, detect_autostart,
                    is_home_path, storage_rel, validate_rel_path, hooks_disabled)
+from . import shared
 from .sources import clone, detect_layout, is_git_url
 
 
@@ -255,6 +256,8 @@ def update_profile(store: Store, name: str, dry_run: bool = False, add: list[str
             if staging.exists():
                 shutil.rmtree(staging)
             shutil.copytree(prof.root, staging, symlinks=True)
+            # dotswitch's shared-settings loader isn't an edit of yours: merge without it, add it back after.
+            shared.remove(staging / "files")
             res = UpdateResult()
             bk = store._new_backup_dir(f"update-{name}")
             conflicts = (tmp / "conflicts") if dry_run else (bk / "conflicts")
@@ -283,6 +286,7 @@ def update_profile(store: Store, name: str, dry_run: bool = False, add: list[str
                 return res  # nothing new upstream: leave the profile alone
 
             # 4. Swap it in.
+            store._ensure_shared(Profile(**{**prof.__dict__, "root": staging}))
             upstream = staging / "upstream"
             if upstream.exists():
                 shutil.rmtree(upstream)

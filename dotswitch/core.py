@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
+from . import shared
+
 
 UNSCOPED_KILL = re.compile(r"\b(pkill|killall)\b")
 
@@ -85,6 +87,8 @@ def validate_rel_path(p: str) -> str:
     if home and pp.parts[0] == ".config":
         raise DotswitchError(f"invalid path {p!r}: write paths inside ~/.config without the prefix, e.g. "
                              f"{str(PurePosixPath(*pp.parts[1:])) or 'hypr'!r}")
+    if not home and pp.parts[0] == "dotswitch":
+        raise DotswitchError(f"invalid path {p!r}: ~/.config/dotswitch is dotswitch's own (shared settings)")
     return HOME_PREFIX + str(pp) if home else str(pp)
 
 
@@ -408,6 +412,9 @@ class Store:
                 displaced.setdefault(str(op.dest), str(op.backup_to))  # keep the oldest: your original
             elif op.kind == "restore":
                 displaced.pop(str(op.dest), None)
+        self._write_state(state)
+
+    def _write_state(self, state: dict) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".tmp")
         with open(tmp, "w") as f:
@@ -521,7 +528,9 @@ class Store:
         src_root = Path(src_root)
         if home_src is None and src_root.name == ".config":
             home_src = src_root.parent
-        return self._create_profile(name, paths, src_root, home_src, keep_upstream=True, **meta)
+        prof = self._create_profile(name, paths, src_root, home_src, keep_upstream=True, **meta)
+        self._ensure_shared(prof)  # after the upstream/ copy, which stays as the source has it
+        return prof
 
     @_locked
     def adopt(self, name: str, paths: list[str], **meta) -> Profile:
@@ -556,6 +565,7 @@ class Store:
             raise
         self._set_active(name)
         self._journal_clear()
+        self._ensure_shared(prof)
         return prof
 
     # ---- switching ----------------------------------------------------
@@ -622,6 +632,7 @@ class Store:
             return ops
         run_hooks = run_hooks and not hooks_disabled()
         target = self.get(name)
+        self._ensure_shared(target)
         cur_name = self.active()
         current = self.get(cur_name) if cur_name and cur_name in self.list_profiles() else None
         switching = current is not None and current.name != name
@@ -874,6 +885,41 @@ class Store:
         return prof
 
     # ---- inspection ---------------------------------------------------
+    # ---- shared Hyprland settings ------------------------------------
+    @property
+    def shared_path(self) -> Path:
+        return shared.shared_file(self.config)
+
+    def shared_enabled(self) -> bool:
+        return bool(self._state().get("shared"))
+
+    def _ensure_shared(self, prof: Profile) -> bool:
+        """If shared settings are on, make sure the profile loads them. True if its hyprland.lua changed."""
+        return self.shared_enabled() and shared.add(prof.files_dir, self.shared_path)
+
+    @_locked
+    def set_shared(self, on: bool, run_hooks: bool = True,
+                   log: Callable[[str], None] = lambda s: None) -> list[str]:
+        """Turn shared settings on (create the file if needed, make every profile load it) or off (stop
+        loading it; the file is kept). Returns the profiles whose hyprland.lua changed."""
+        self.require_no_journal()
+        if on and not self.shared_path.exists():
+            self.shared_path.parent.mkdir(parents=True, exist_ok=True)
+            self.shared_path.write_text(shared.TEMPLATE)
+            log(f"created {self.shared_path}")
+        state = self._state()
+        state["shared"] = on
+        self._write_state(state)
+        changed = []
+        for name in self.list_profiles():
+            files = self.get(name).files_dir
+            if shared.add(files, self.shared_path) if on else shared.remove(files):
+                changed.append(name)
+                log(f"{'now loads' if on else 'no longer loads'} shared settings: {name}")
+        if run_hooks and not hooks_disabled() and self.active() in changed:
+            self._reload_hyprland(log)
+        return changed
+
     def status(self) -> dict[str, str]:
         """Per owned path of the active profile: ok | missing | replaced | wrong-link."""
         name = self.active()
