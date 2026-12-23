@@ -8,13 +8,16 @@ from .core import DotswitchError, Store, missing_packages, profile_warnings, sou
 
 
 def _meta(args) -> dict:
-    return {"packages": args.package or [], "start": args.start or [], "stop": args.stop or []}
+    return {"packages": args.package or [], "start": args.start or [], "stop": args.stop or [],
+            "autostart": args.autostart or None}  # None = detect from the profile's Hyprland config
 
 
 def _add_meta_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--package", action="append", metavar="PKG", help="package this profile needs (repeatable)")
     p.add_argument("--start", action="append", metavar="CMD", help="command to start its shell/bar (repeatable)")
     p.add_argument("--stop", action="append", metavar="CMD", help="command to stop its shell/bar (repeatable)")
+    p.add_argument("--autostart", action="append", metavar="CMD",
+                   help="session program (repeatable); default: detected from hyprland.start in its Lua config")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,10 +44,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", "-n", action="store_true", help="show what would happen")
     p.add_argument("--no-hooks", action="store_true", help="don't run start/stop hooks or hyprctl reload")
 
+    p = sub.add_parser("autostart", help="show a profile's session programs")
+    p.add_argument("name")
+    p.add_argument("--detect", action="store_true", help="re-detect them from its Hyprland config and save")
+
     p = sub.add_parser("recover", help="clean up after a switch that was interrupted (crash, power loss)")
     p.add_argument("--finish", action="store_true", help="complete the interrupted switch instead of undoing it")
     p.add_argument("--no-hooks", action="store_true", help="don't run start hooks or hyprctl reload")
     return ap
+
+
+def _print_autostart(store: Store, prof) -> None:
+    print(f"autostart for {prof.name!r} ({len(prof.autostart)}):")
+    for c in prof.autostart:
+        print(f"  {c}")
+    if store.autostart_skipped:
+        print("could not read these (built with variables); add them to profile.toml by hand if needed:")
+        for line in store.autostart_skipped:
+            print(f"  {line}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -74,11 +91,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "adopt":
             prof = store.adopt(args.name, args.paths, **_meta(args))
             print(f"adopted {len(prof.paths)} path(s) into profile {prof.name!r}; originals backed up in {store.backups_dir}")
+            _print_autostart(store, prof)
         elif args.cmd == "import":
             for w in source_warnings(Path(args.source), args.paths):
                 print(f"warning: {w}", file=sys.stderr)
             prof = store.import_profile(args.name, args.source, args.paths, **_meta(args))
             print(f"created profile {prof.name!r} with {len(prof.paths)} path(s)")
+            _print_autostart(store, prof)
             for w in profile_warnings(prof):
                 print(f"warning: {w}", file=sys.stderr)
         elif args.cmd == "use":
@@ -97,6 +116,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{args.name!r} is already active")
             elif not args.dry_run:
                 print(f"switched to {args.name!r}")
+        elif args.cmd == "autostart":
+            prof = store.redetect_autostart(args.name) if args.detect else store.get(args.name)
+            _print_autostart(store, prof)
         elif args.cmd == "recover":
             print(store.recover(finish=args.finish, run_hooks=not args.no_hooks,
                                 log=lambda s: print(s, file=sys.stderr)))

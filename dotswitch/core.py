@@ -18,6 +18,7 @@ import errno
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -72,6 +73,12 @@ def _check_no_overlap(paths: list[str]) -> None:
                 raise DotswitchError(f"paths overlap: {paths[i]!r} contains {paths[j]!r}")
 
 
+def _toml_multiline_list(items: list[str]) -> str:
+    if not items:
+        return "[]"
+    return "[\n" + "".join(f"    {json.dumps(i)},\n" for i in items) + "]"
+
+
 def _toml_list(items: list[str]) -> str:
     # JSON string escapes are valid TOML basic-string escapes.
     return "[" + ", ".join(json.dumps(i) for i in items) + "]"
@@ -85,6 +92,7 @@ class Profile:
     packages: list[str] = field(default_factory=list)
     start: list[str] = field(default_factory=list)
     stop: list[str] = field(default_factory=list)
+    autostart: list[str] = field(default_factory=list)
 
     @property
     def files_dir(self) -> Path:
@@ -113,6 +121,7 @@ class Profile:
             packages=list(data.get("packages", [])),
             start=list(hooks.get("start", [])),
             stop=list(hooks.get("stop", [])),
+            autostart=list(data.get("autostart", [])),
         )
 
     def save(self) -> None:
@@ -123,6 +132,9 @@ class Profile:
             f"paths = {_toml_list(self.paths)}\n"
             f"# Packages this profile needs (only checked, never installed automatically).\n"
             f"packages = {_toml_list(self.packages)}\n"
+            f"# Programs this setup starts with the session (normally only at Hyprland start).\n"
+            f"# dotswitch runs them when switching in and stops them when switching out.\n"
+            f"autostart = {_toml_multiline_list(self.autostart)}\n"
             f"\n[hooks]\n"
             f"# Shell commands run when leaving / entering this profile.\n"
             f"stop = {_toml_list(self.stop)}\n"
@@ -166,6 +178,8 @@ class Store:
         # Test seam: called with the op index before each op runs.
         self.before_op: Callable[[int, Op], None] | None = None
         self._journal: dict | None = None
+        # exec_cmd lines that autostart detection could not read (set by import/adopt).
+        self.autostart_skipped: list[str] = []
 
     # ---- layout -------------------------------------------------------
     @property
@@ -255,6 +269,9 @@ class Store:
                     shutil.copytree(src, dst, symlinks=True)
                 else:
                     shutil.copy2(src, dst, follow_symlinks=False)
+            self.autostart_skipped = []
+            if meta.get("autostart") is None:
+                meta["autostart"], self.autostart_skipped = detect_autostart(staging / "files")
             prof = Profile(name=name, root=staging, paths=paths, **meta)
             prof.save()
             if _test_crash_point() == (-1, "copy"):
@@ -364,6 +381,7 @@ class Store:
             # welcome screens) whose config lives in the profile we're leaving. Must run before the
             # links change, while ~/.config paths still resolve into the old profile.
             self._stop_profile_quickshells(current, log)
+            _stop_autostart(current, log)
 
         if ops:
             self._journal_begin("use", name, previous=cur_name, ops=ops)
@@ -375,8 +393,7 @@ class Store:
             self._journal_clear()
             # Files are back as they were; bring the old shell back too.
             if run_hooks and switching:
-                for cmd in current.start:
-                    _run_hook(cmd, wait=False, log=log)
+                self._enter_hooks(current, log)
             raise
 
         self._set_active(name)
@@ -405,7 +422,12 @@ class Store:
             _run_hook("hyprctl reload", wait=True, log=log)
         for cmd in prof.start:
             log(f"start hook: {cmd}")
-            _run_hook(cmd, wait=False, log=log)
+            _launch(cmd, prof.name, log)
+        for cmd in prof.autostart:
+            if cmd in prof.start:
+                continue
+            log(f"autostart: {cmd}")
+            _launch(cmd, prof.name, log)
 
     # ---- journal & recovery --------------------------------------------
     # Every op is atomic (rename, symlink, unlink on one filesystem), and the journal on disk
@@ -527,6 +549,12 @@ class Store:
         if run_hooks and prev and prev in self.list_profiles():
             self._enter_hooks(self.get(prev), log)
         return f"undid interrupted {j['kind']} of {name!r}; " + (f"back on {prev!r}" if prev else "nothing is managed")
+
+    def redetect_autostart(self, name: str) -> Profile:
+        prof = self.get(name)
+        prof.autostart, self.autostart_skipped = detect_autostart(prof.files_dir)
+        prof.save()
+        return prof
 
     # ---- inspection ---------------------------------------------------
     def status(self) -> dict[str, str]:
@@ -695,3 +723,188 @@ def _test_crash_point() -> tuple[int, str] | None:
         return -1, "copy"
     i, _, when = v.partition(":")
     return int(i), when or "before"
+
+
+# ---- autostart detection --------------------------------------------------------
+
+_LUA_STR = r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\''
+_EXEC_RE = re.compile(r'hl\.exec_cmd\(\s*(' + _LUA_STR + r')\s*\)')
+_EXEC_ANY_RE = re.compile(r'hl\.exec_cmd\(')
+_START_RE = re.compile(r'hl\.on\(\s*["\']hyprland\.start["\']')
+_STRIP_STR_RE = re.compile(_LUA_STR)
+
+
+def _lua_unquote(lit: str) -> str:
+    body = lit[1:-1]
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), body)
+
+
+def detect_autostart(files_dir: Path) -> tuple[list[str], list[str]]:
+    """Find hl.exec_cmd("...") calls inside hl.on("hyprland.start", ...) blocks of a profile's hypr/ Lua files.
+
+    Returns (commands, skipped) where skipped are exec_cmd lines built dynamically (e.g. with ..),
+    which the user has to add by hand if they matter.
+    """
+    hypr = Path(files_dir) / "hypr"
+    cmds: list[str] = []
+    skipped: list[str] = []
+    if not hypr.is_dir():
+        return cmds, skipped
+    for f in sorted(hypr.rglob("*.lua")):
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        i = 0
+        while i < len(lines):
+            if not _START_RE.search(lines[i]) or lines[i].lstrip().startswith("--"):
+                i += 1
+                continue
+            depth = 0
+            j = i
+            while j < len(lines):
+                line = lines[j]
+                code = line.split("--", 1)[0] if not line.lstrip().startswith("--") else ""
+                bare = _STRIP_STR_RE.sub('""', code)
+                depth += len(re.findall(r"\b(function|if|do)\b", bare)) - len(re.findall(r"\bend\b", bare))
+                if j > i and not line.lstrip().startswith("--") and _EXEC_ANY_RE.search(line):
+                    m = _EXEC_RE.search(line)
+                    if m:
+                        cmds.append(_lua_unquote(m.group(1)))
+                    else:
+                        skipped.append(f"{f.relative_to(hypr.parent)}:{j + 1}: {line.strip()}")
+                if depth <= 0 and j > i:
+                    break
+                j += 1
+            i = j + 1
+    seen: set[str] = set()
+    return [c for c in cmds if not (c in seen or seen.add(c))], skipped
+
+
+# ---- session processes ------------------------------------------------------------
+# Programs dotswitch starts carry DOTSWITCH_OWNER=<profile>@<session> in their environment, which
+# survives forks and daemonizing. Leaving a profile stops everything with that tag, plus untagged
+# processes of the same Hyprland session whose command line matches one of the profile's autostart
+# entries (those were started by Hyprland itself at login).
+
+def _session_id() -> str:
+    return os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "nosession"
+
+
+def _owner_tag(profile: str) -> str:
+    return f"{profile}@{_session_id()}"
+
+
+def _launch(cmd: str, profile: str, log: Callable[[str], None]) -> None:
+    """Start cmd tagged with its profile; through Hyprland when possible so it gets Hyprland's env."""
+    tag = _owner_tag(profile)
+    full = f"env DOTSWITCH_OWNER={shlex.quote(tag)} sh -c {shlex.quote(cmd)}"
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl") and "]==]" not in full:
+        try:
+            r = subprocess.run(["hyprctl", "dispatch", f"hl.dsp.exec_cmd([==[{full}]==])"],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip().lower().endswith("ok"):
+                return
+            log(f"  hyprctl exec failed ({(r.stdout or r.stderr).strip()[:120]}); starting it directly")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log(f"  hyprctl exec failed ({e}); starting it directly")
+    try:
+        subprocess.Popen(["sh", "-c", cmd], env={**os.environ, "DOTSWITCH_OWNER": tag},
+                         start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log(f"  could not start {cmd!r}: {e}")
+
+
+def _own_processes():
+    """(pid, argv, env) for every process of this user that we can read."""
+    uid = os.getuid()
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{d}").st_uid != uid:
+                continue
+            with open(f"/proc/{d}/cmdline", "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+            with open(f"/proc/{d}/environ", "rb") as f:
+                env = dict(kv.decode(errors="replace").partition("=")[::2] for kv in f.read().split(b"\0") if kv)
+        except OSError:
+            continue
+        if argv:
+            yield int(d), argv, env
+
+
+def _ancestors() -> set[int]:
+    """Our own pid and every parent up the chain: never kill the terminal running dotswitch."""
+    out, pid = set(), os.getpid()
+    while pid > 1 and pid not in out:
+        out.add(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def _expand(cmd: str, env: dict[str, str]) -> str:
+    return re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: env.get(m.group(1) or m.group(2), m.group(0)), cmd)
+
+
+def _matches_autostart(cmd: str, argv: list[str], env: dict[str, str]) -> bool:
+    """Is this process what `cmd` would have started? (Last command of an && / ; chain.)"""
+    last = re.split(r"&&|\|\||;", cmd)[-1].strip()
+    for c in {cmd.strip(), last, _expand(cmd.strip(), env), _expand(last, env)}:
+        if len(argv) >= 3 and os.path.basename(argv[0]) in ("sh", "bash", "dash", "zsh") \
+                and argv[1] == "-c" and argv[2].strip() == c:
+            return True
+        try:
+            want = shlex.split(c)
+        except ValueError:
+            continue
+        if want and len(argv) == len(want) and os.path.basename(argv[0]) == os.path.basename(want[0]) \
+                and argv[1:] == want[1:]:
+            return True
+    return False
+
+
+def _stop_autostart(prof: Profile, log: Callable[[str], None]) -> None:
+    tag, sid = _owner_tag(prof.name), _session_id()
+    protected = _ancestors()
+    victims = []
+    for pid, argv, env in _own_processes():
+        if pid in protected:
+            continue
+        owner = env.get("DOTSWITCH_OWNER")
+        if owner == tag:
+            victims.append((pid, argv))
+        elif owner is None and sid != "nosession" and env.get("HYPRLAND_INSTANCE_SIGNATURE") == sid \
+                and any(_matches_autostart(c, argv, env) for c in prof.autostart):
+            victims.append((pid, argv))
+    if not victims:
+        return
+    for pid, argv in victims:
+        log(f"stopping {prof.name} process {pid}: {' '.join(argv)[:80]}")
+        _signal(pid, signal.SIGTERM)
+    deadline = time.time() + 3
+    while time.time() < deadline and any(_alive(p) for p, _ in victims):
+        time.sleep(0.1)
+    for pid, _ in victims:
+        if _alive(pid):
+            _signal(pid, signal.SIGKILL)
+
+
+def _signal(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False

@@ -423,3 +423,102 @@ class TestWarnings(FakeHome):
         r = subprocess.run([sys.executable, "-m", "dotswitch", "import", "sub2", str(src), "qs"],
                            cwd=REPO, capture_output=True, text=True, env=os.environ.copy())
         self.assertNotIn("submodule", r.stderr)
+
+
+class TestAutostart(FakeHome):
+    def setUp(self):
+        super().setUp()
+        import uuid
+        self.sid = f"dstest-{uuid.uuid4().hex[:8]}"
+        os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = self.sid  # fake session; hyprctl can't reach it (own runtime dir)
+        self.spawned: list[subprocess.Popen] = []
+
+    def tearDown(self):
+        import dotswitch.core as core
+        for pid, argv, env in core._own_processes():
+            if self.sid in env.get("DOTSWITCH_OWNER", "") or env.get("HYPRLAND_INSTANCE_SIGNATURE") == self.sid:
+                core._signal(pid, 9)
+        for p in self.spawned:
+            p.kill()
+            p.wait()
+        super().tearDown()
+
+    def spawn(self, argv, session=None, owner=None):
+        env = os.environ.copy()
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = session or self.sid
+        env.pop("DOTSWITCH_OWNER", None)
+        if owner:
+            env["DOTSWITCH_OWNER"] = owner
+        p = subprocess.Popen(argv, env=env)
+        self.spawned.append(p)
+        return p
+
+    def tagged(self, profile, argv):
+        import dotswitch.core as core
+        want = f"{profile}@{self.sid}"
+        return [pid for pid, a, env in core._own_processes() if env.get("DOTSWITCH_OWNER") == want and a == argv]
+
+    def wait_for(self, fn, timeout=5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            if fn():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_detect_from_lua(self):
+        from dotswitch.core import detect_autostart
+        write(self.home / "p" / "hypr" / "hyprland" / "execs.lua", """
+local vars = require("variables")
+hl.on("hyprland.start", function()
+    hl.exec_cmd("wl-paste --type text --watch cliphist store")
+    --hl.exec_cmd("commented-out")
+    if vars.x then
+        hl.exec_cmd('single "quoted"')
+    end
+    hl.exec_cmd("hyprctl setcursor " .. vars.cursor)
+    hl.exec_cmd("sleep 1 && gammastep") -- trailing comment
+end)
+hl.bind("SUPER + T", hl.dsp.exec_cmd("foot"))
+hl.exec_cmd("outside-the-start-block")
+""")
+        cmds, skipped = detect_autostart(self.home / "p")
+        self.assertEqual(cmds, ["wl-paste --type text --watch cliphist store", 'single "quoted"', "sleep 1 && gammastep"])
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("setcursor", skipped[0])
+
+    def test_switch_stops_old_and_starts_new(self):
+        self.store.adopt("caelestia", ["hypr"], autostart=["sleep 4242", "sleep 1 && sleep 4243"])
+        self.store.import_profile("other", self.other_src, ["hypr"], autostart=["sleep 4244"])
+        # What Hyprland itself started at login (untagged), plus decoys that must survive.
+        login_a = self.spawn(["sleep", "4242"])
+        login_b = self.spawn(["sleep", "4243"])
+        other_session = self.spawn(["sleep", "4242"], session="some-other-session")
+        unrelated = self.spawn(["sleep", "4245"])
+        foreign_tag = self.spawn(["sleep", "4246"], owner=f"caelestia@some-other-session")
+
+        self.store.use("other")
+        self.assertTrue(self.wait_for(lambda: login_a.poll() is not None and login_b.poll() is not None))
+        for p in (other_session, unrelated, foreign_tag):
+            self.assertIsNone(p.poll(), p.args)
+        self.assertTrue(self.wait_for(lambda: self.tagged("other", ["sleep", "4244"])))
+
+        self.store.use("caelestia")
+        self.assertTrue(self.wait_for(lambda: not self.tagged("other", ["sleep", "4244"])))
+        self.assertTrue(self.wait_for(lambda: self.tagged("caelestia", ["sleep", "4242"])))
+        self.assertTrue(self.wait_for(lambda: self.tagged("caelestia", ["sleep", "4243"]), timeout=6))
+
+        # And the tagged ones it started are stopped again when leaving.
+        self.store.use("other")
+        self.assertTrue(self.wait_for(lambda: not self.tagged("caelestia", ["sleep", "4242"])))
+
+    def test_never_kills_its_own_parent(self):
+        self.store.adopt("caelestia", ["hypr"], autostart=["sleep 4247"])
+        self.store.import_profile("other", self.other_src, ["hypr"], autostart=[])
+        env = os.environ.copy()
+        env["DOTSWITCH_OWNER"] = f"caelestia@{self.sid}"  # e.g. a terminal that caelestia's autostart opened
+        r = subprocess.run(["sh", "-c", f"{sys.executable} -m dotswitch use other --no-hooks; "
+                                        f"{sys.executable} -m dotswitch use caelestia; "
+                                        f"{sys.executable} -m dotswitch use other; echo parent-survived"],
+                           cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+        self.assertIn("parent-survived", r.stdout, r.stderr)

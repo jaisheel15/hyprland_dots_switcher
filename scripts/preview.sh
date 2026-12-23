@@ -156,7 +156,7 @@ case "${1:-}" in
     [[ -d "$src" ]] || die "clone https://github.com/end-4/dots-hyprland to $SB/src/end4 first"
     in_sandbox python3 -m dotswitch import end4 "$src" hypr quickshell foot fuzzel kitty matugen wlogout \
       --package quickshell-git --package matugen --package hypridle \
-      --stop "qs -c ii kill" --start "qs -c ii -n -d" ;;
+      --stop "qs -c ii kill" ;;  # its shell is in the autostart list detected from hyprland.start
   run) shift; in_sandbox "$@" ;;
   status)
     echo "sandbox: $SB ($( [[ -d "$SBHOME" ]] && echo exists || echo not created ))"

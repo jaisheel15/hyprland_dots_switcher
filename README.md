@@ -62,6 +62,22 @@ scripts/preview.sh import-end4
 scripts/preview.sh dotswitch use end4
 ```
 
+## Startup programs (autostart)
+
+Most setups start programs only when Hyprland starts (`hl.on("hyprland.start", ...)`), so a plain config reload
+would leave the old setup's programs running and never start the new one's. `adopt` and `import` detect these
+`hl.exec_cmd(...)` lines and store them as `autostart` in `profile.toml`. Lines built from variables (`..`) can't be
+read and are listed so you can add them by hand. `dotswitch autostart NAME [--detect]` shows or re-detects them.
+
+On a switch, dotswitch:
+- stops the old profile's programs: everything it started (tagged with `DOTSWITCH_OWNER=<profile>@<session>`, which
+  survives forks and daemons), plus untagged programs of the same Hyprland session whose command line matches one of
+  the old profile's autostart entries (started by Hyprland at login). It never stops its own parent processes.
+- starts the new profile's autostart through `hyprctl dispatch 'hl.dsp.exec_cmd(...)'`, so they get Hyprland's env.
+
+Not covered: programs started through D-Bus activation (e.g. a keyring daemon) and environment variables set by the
+old profile's `hl.env(...)`, which stay until you log out.
+
 ### Things learned from real dots
 
 - Hyprland 0.5x only reads `hyprland.lua`. With only `hyprland.conf` it silently writes and loads its own default
