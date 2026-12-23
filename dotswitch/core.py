@@ -57,16 +57,41 @@ def hooks_disabled() -> bool:
     return os.environ.get("DOTSWITCH_NO_HOOKS", "") not in ("", "0")
 
 
+HOME_PREFIX = "~/"
+DEFAULT_SETTINGS = ["/org/gnome/desktop/interface/"]
+
+
+def validate_dconf_dir(d: str) -> str:
+    if not re.fullmatch(r"/([A-Za-z0-9_.-]+/)+", d) or any(part in (".", "..") for part in d.split("/")):
+        raise DotswitchError(f"invalid dconf folder {d!r}: like /org/gnome/desktop/interface/")
+    return d
+
+
+def is_home_path(p: str) -> bool:
+    return p.startswith(HOME_PREFIX)
+
+
 def validate_rel_path(p: str) -> str:
-    """Owned paths must be plain relative paths inside the config dir."""
-    pp = PurePosixPath(p)
-    if not p or pp.is_absolute() or ".." in pp.parts or str(pp) in (".", ""):
-        raise DotswitchError(f"invalid path {p!r}: must be relative to the config dir, without '..'")
-    return str(pp)
+    """An owned path: relative to the config dir ("hypr"), or to home with a "~/" prefix ("~/.local/state/x")."""
+    home = is_home_path(p)
+    rest = p[len(HOME_PREFIX):] if home else p
+    pp = PurePosixPath(rest)
+    if not rest or pp.is_absolute() or ".." in pp.parts or str(pp) in (".", ""):
+        raise DotswitchError(f"invalid path {p!r}: must be relative (to ~/.config, or to ~ with a '~/' prefix), "
+                             "without '..'")
+    if home and pp.parts[0] == ".config":
+        raise DotswitchError(f"invalid path {p!r}: write paths inside ~/.config without the prefix, e.g. "
+                             f"{str(PurePosixPath(*pp.parts[1:])) or 'hypr'!r}")
+    return HOME_PREFIX + str(pp) if home else str(pp)
+
+
+def storage_rel(p: str) -> str:
+    """Where an owned path lives inside a profile's files/ dir."""
+    return "@home/" + p[len(HOME_PREFIX):] if is_home_path(p) else p
 
 
 def _check_no_overlap(paths: list[str]) -> None:
-    parts = [PurePosixPath(p).parts for p in paths]
+    parts = [("home" if is_home_path(p) else "cfg",) + PurePosixPath(storage_rel(p)).parts for p in paths]
     for i, a in enumerate(parts):
         for j, b in enumerate(parts):
             if i != j and b[: len(a)] == a:
@@ -93,10 +118,16 @@ class Profile:
     start: list[str] = field(default_factory=list)
     stop: list[str] = field(default_factory=list)
     autostart: list[str] = field(default_factory=list)
+    source: str = ""  # where it was imported from (git URL or folder), for reference
+    # dconf folders saved when leaving the profile and loaded when entering it (GTK/icon/cursor theme, fonts...).
+    settings: list[str] = field(default_factory=lambda: list(DEFAULT_SETTINGS))
 
     @property
     def files_dir(self) -> Path:
         return self.root / "files"
+
+    def stored(self, p: str) -> Path:
+        return self.files_dir / storage_rel(p)
 
     @property
     def manifest(self) -> Path:
@@ -122,12 +153,15 @@ class Profile:
             start=list(hooks.get("start", [])),
             stop=list(hooks.get("stop", [])),
             autostart=list(data.get("autostart", [])),
+            source=str(data.get("source", "")),
+            settings=[validate_dconf_dir(d) for d in data.get("settings", DEFAULT_SETTINGS)],
         )
 
     def save(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         text = (
             f"name = {json.dumps(self.name)}\n"
+            f"source = {json.dumps(self.source)}\n"
             f"# Paths relative to $XDG_CONFIG_HOME that this profile owns.\n"
             f"paths = {_toml_list(self.paths)}\n"
             f"# Packages this profile needs (only checked, never installed automatically).\n"
@@ -135,6 +169,8 @@ class Profile:
             f"# Programs this setup starts with the session (normally only at Hyprland start).\n"
             f"# dotswitch runs them when switching in and stops them when switching out.\n"
             f"autostart = {_toml_multiline_list(self.autostart)}\n"
+            f"# dconf folders saved when you leave this profile and restored when you come back.\n"
+            f"settings = {_toml_list(self.settings)}\n"
             f"\n[hooks]\n"
             f"# Shell commands run when leaving / entering this profile.\n"
             f"stop = {_toml_list(self.stop)}\n"
@@ -147,7 +183,7 @@ class Profile:
 class Op:
     """One filesystem step of a switch, with enough info to undo it."""
 
-    kind: str  # "unlink" | "backup" | "link"
+    kind: str  # "unlink" | "backup" | "link" | "restore" (move a set-aside path back from backups)
     dest: Path
     target: Path | None = None  # link target (for unlink: the old one)
     backup_to: Path | None = None
@@ -168,6 +204,8 @@ class Op:
             return f"remove link {self.dest} -> {self.target}"
         if self.kind == "backup":
             return f"back up {self.dest} -> {self.backup_to}"
+        if self.kind == "restore":
+            return f"restore your {self.dest} <- {self.backup_to}"
         return f"link {self.dest} -> {self.target}"
 
 
@@ -175,6 +213,7 @@ class Store:
     def __init__(self, root: Path | None = None, config: Path | None = None):
         self.root = Path(root) if root else store_home()
         self.config = Path(config) if config else config_home()
+        self.home = Path.home()
         # Test seam: called with the op index before each op runs.
         self.before_op: Callable[[int, Op], None] | None = None
         self._journal: dict | None = None
@@ -207,17 +246,90 @@ class Store:
             raise DotswitchError(f"no such profile: {name!r}")
         return Profile.load(root)
 
-    def active(self) -> str | None:
+    def _state(self) -> dict:
         try:
-            return json.loads(self.state_file.read_text()).get("active")
+            return json.loads(self.state_file.read_text())
         except FileNotFoundError:
-            return None
+            return {}
 
-    def _set_active(self, name: str | None) -> None:
+    def active(self) -> str | None:
+        return self._state().get("active")
+
+    def previous(self) -> str | None:
+        """The profile that was active before the current one (for `undo`)."""
+        prev = self._state().get("previous")
+        return prev if prev in self.list_profiles() else None
+
+    def remove(self, name: str) -> Path:
+        """Move a profile out of the way (into backups/), so it can still be recovered by hand."""
+        self.require_no_journal()
+        prof = self.get(name)
+        if self.active() == name:
+            raise DotswitchError(f"{name!r} is active; switch to another profile first")
+        dest = self._new_backup_dir(f"removed-{name}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(prof.root, dest)
+        return dest
+
+    def backups(self) -> list[tuple[Path, int, bool]]:
+        """(folder, size in bytes, still needed) for each backup, oldest first.
+
+        "Still needed" = it holds one of your set-aside paths, which dotswitch will restore later.
+        """
+        if not self.backups_dir.is_dir():
+            return []
+        needed = {Path(b) for b in self.displaced().values()}
+        out = []
+        for d in sorted(p for p in self.backups_dir.iterdir() if p.is_dir()):
+            size = 0
+            for dirpath, _, files in os.walk(d):
+                for f in files:
+                    try:
+                        size += os.lstat(os.path.join(dirpath, f)).st_size
+                    except OSError:
+                        pass
+            out.append((d, size, any(n == d or d in n.parents for n in needed)))
+        return out
+
+    def prune_backups(self, keep: int, dry_run: bool = False) -> list[Path]:
+        """Delete all but the newest `keep` backups; never one that holds a set-aside path."""
+        if keep < 0:
+            raise DotswitchError("--keep must be 0 or more")
+        # The adopt-* backup is your setup exactly as it was before dotswitch: always kept.
+        removable = [d for d, _, needed in self.backups() if not needed and "-adopt-" not in d.name]
+        doomed = removable[: max(0, len(removable) - keep)]
+        if not dry_run:
+            for d in doomed:
+                shutil.rmtree(d)
+        return doomed
+
+    def displaced(self) -> dict[str, str]:
+        """Your own (unmanaged) paths that a profile pushed aside: dest -> where it sits in backups/.
+
+        They come back automatically as soon as no active profile owns that path.
+        """
+        return dict(self._state().get("displaced", {}))
+
+    def _set_active(self, name: str | None, ops: list[Op] | None = None) -> None:
+        """Record the active profile; for a `use`, also update the displaced list from its ops."""
+        state = self._state()
+        if state.get("active") and state.get("active") != name:
+            state["previous"] = state["active"]
+        state["active"] = name
+        displaced = state.setdefault("displaced", {})
+        for op in ops or []:
+            if op.kind == "backup":
+                displaced.setdefault(str(op.dest), str(op.backup_to))  # keep the oldest: your original
+            elif op.kind == "restore":
+                displaced.pop(str(op.dest), None)
         self.root.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"active": name}) + "\n")
+        with open(tmp, "w") as f:
+            f.write(json.dumps(state, indent=1) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, self.state_file)
+        _fsync_dir(self.root)
 
     @staticmethod
     def _check_name(name: str) -> None:
@@ -237,9 +349,36 @@ class Store:
             d = self.backups_dir / f"{stamp}-{label}-{n}"
         return d
 
-    def _precheck_create(self, name: str, paths: list[str], src_root: Path) -> list[str]:
+    def dest(self, p: str) -> Path:
+        """Where an owned path lives in the user's home."""
+        return self.home / p[len(HOME_PREFIX):] if is_home_path(p) else self.config / p
+
+    @staticmethod
+    def _src(p: str, src_root: Path, home_src: Path | None) -> Path:
+        if is_home_path(p):
+            if home_src is None:
+                raise DotswitchError(f"{p!r} is relative to home, but the source has no home folder "
+                                     "(pass --home-source)")
+            return home_src / p[len(HOME_PREFIX):]
+        return src_root / p
+
+    @staticmethod
+    def _normalize(p: str, src_root: Path, home_src: Path | None) -> str:
+        """Accept absolute paths too (the shell expands "~/x" before we see it)."""
+        if not os.path.isabs(p):
+            return p
+        ap = Path(os.path.abspath(p))
+        for root, prefix in ((src_root, ""), (home_src, HOME_PREFIX)):
+            if root is not None:
+                root = Path(os.path.abspath(root))
+                if ap != root and ap.is_relative_to(root):
+                    return prefix + str(ap.relative_to(root))
+        raise DotswitchError(f"{p} is not inside {src_root}" + (f" or {home_src}" if home_src else ""))
+
+    def _precheck_create(self, name: str, paths: list[str], src_root: Path,
+                         home_src: Path | None = None) -> list[str]:
         self._check_name(name)
-        paths = [validate_rel_path(p) for p in paths]
+        paths = [validate_rel_path(self._normalize(p, src_root, home_src)) for p in paths]
         if not paths:
             raise DotswitchError("give at least one path")
         _check_no_overlap(paths)
@@ -247,23 +386,24 @@ class Store:
         if final.exists():
             raise DotswitchError(f"profile {name!r} already exists")
         for p in paths:
-            src = src_root / p
+            src = self._src(p, src_root, home_src)
             if not (src.exists() or src.is_symlink()):
                 raise DotswitchError(f"{src} does not exist")
             if src.is_symlink() and self._points_into_store(src):
                 raise DotswitchError(f"{src} is already managed by dotswitch")
         return paths
 
-    def _create_profile(self, name: str, paths: list[str], src_root: Path, **meta) -> Profile:
-        """Copy src_root/<path> for each path into a new profile (staged, then renamed)."""
-        paths = self._precheck_create(name, paths, src_root)
+    def _create_profile(self, name: str, paths: list[str], src_root: Path,
+                        home_src: Path | None = None, **meta) -> Profile:
+        """Copy each owned path from the source into a new profile (staged, then renamed)."""
+        paths = self._precheck_create(name, paths, src_root, home_src)
         final = self.profiles_dir / name
         staging = self.profiles_dir / f".{name}.staging"
         if staging.exists():
             shutil.rmtree(staging)
         try:
             for p in paths:
-                src, dst = src_root / p, staging / "files" / p
+                src, dst = self._src(p, src_root, home_src), staging / "files" / storage_rel(p)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if src.is_dir() and not src.is_symlink():
                     shutil.copytree(src, dst, symlinks=True)
@@ -283,9 +423,16 @@ class Store:
         prof.root = final
         return prof
 
-    def import_profile(self, name: str, src_root: Path, paths: list[str], **meta) -> Profile:
-        """Create a profile from another directory (e.g. a cloned repo's .config). Touches nothing in ~/.config."""
-        return self._create_profile(name, paths, Path(src_root), **meta)
+    def import_profile(self, name: str, src_root: Path, paths: list[str],
+                       home_src: Path | None = None, **meta) -> Profile:
+        """Create a profile from another directory (e.g. a cloned repo's .config). Touches nothing in your home.
+
+        "~/..." paths are taken from home_src, which defaults to src_root's parent when src_root is a ".config" dir.
+        """
+        src_root = Path(src_root)
+        if home_src is None and src_root.name == ".config":
+            home_src = src_root.parent
+        return self._create_profile(name, paths, src_root, home_src, **meta)
 
     def adopt(self, name: str, paths: list[str], **meta) -> Profile:
         """Turn the current ~/.config setup into a profile and make it active.
@@ -298,18 +445,18 @@ class Store:
                 f"profile {self.active()!r} is already active; adopt is for the first, unmanaged setup. "
                 "Use 'import' for additional profiles."
             )
-        paths = self._precheck_create(name, paths, self.config)
+        paths = self._precheck_create(name, paths, self.config, self.home)
         files = self.profiles_dir / name / "files"
         bdir = self._new_backup_dir(f"adopt-{name}")
         ops: list[Op] = []
         for p in paths:
-            dest = self.config / p
-            ops.append(Op("backup", dest, backup_to=bdir / p))
-            ops.append(Op("link", dest, target=files / p))
+            dest = self.dest(p)
+            ops.append(Op("backup", dest, backup_to=bdir / storage_rel(p)))
+            ops.append(Op("link", dest, target=files / storage_rel(p)))
         # Journal first: a crash while copying or linking is then recoverable.
         self._journal_begin("adopt", name, previous=None, ops=ops)
         try:
-            prof = self._create_profile(name, paths, self.config, **meta)
+            prof = self._create_profile(name, paths, self.config, self.home, **meta)
             self._run_ops(ops)
         except RollbackIncomplete:
             raise  # keep the journal and the profile copy for `recover`
@@ -329,7 +476,7 @@ class Store:
         current = self.get(cur_name) if cur_name and cur_name in self.list_profiles() else None
 
         for p in target.paths:
-            src = target.files_dir / p
+            src = target.stored(p)
             if not (src.exists() or src.is_symlink()):
                 raise DotswitchError(f"profile {name!r} declares {p!r} but {src} is missing")
 
@@ -341,22 +488,31 @@ class Store:
                 if self._points_into_store(dest):
                     ops.append(Op("unlink", dest, target=Path(os.readlink(dest))))
                 else:
-                    ops.append(Op("backup", dest, backup_to=bdir / p))
+                    ops.append(Op("backup", dest, backup_to=bdir / storage_rel(p)))
             elif dest.exists():
-                ops.append(Op("backup", dest, backup_to=bdir / p))
+                ops.append(Op("backup", dest, backup_to=bdir / storage_rel(p)))
 
         if current and current.name != target.name:
             for p in current.paths:
                 if p not in target.paths:
-                    clear(self.config / p, p)
+                    clear(self.dest(p), p)
 
         for p in target.paths:
-            dest = self.config / p
-            want = target.files_dir / p
+            dest = self.dest(p)
+            want = target.stored(p)
             if dest.is_symlink() and Path(os.readlink(dest)) == want:
                 continue
             clear(dest, p)
             ops.append(Op("link", dest, target=want))
+
+        # Bring back your own paths that are no longer owned by the profile we switch to.
+        owned = {str(self.dest(p)) for p in target.paths}
+        freed = {str(op.dest) for op in ops if op.kind in ("unlink", "backup")}
+        for dest_s, bk in sorted(self.displaced().items()):
+            if dest_s in owned or not os.path.lexists(bk):
+                continue
+            if dest_s in freed or not os.path.lexists(dest_s):
+                ops.append(Op("restore", Path(dest_s), backup_to=Path(bk)))
         return ops
 
     def use(self, name: str, run_hooks: bool = True, dry_run: bool = False,
@@ -371,6 +527,7 @@ class Store:
         switching = current is not None and current.name != name
 
         if run_hooks and switching:
+            self._save_settings(current, log)
             for cmd in current.stop:
                 log(f"stop hook: {cmd}")
                 if UNSCOPED_KILL.search(cmd):
@@ -396,7 +553,7 @@ class Store:
                 self._enter_hooks(current, log)
             raise
 
-        self._set_active(name)
+        self._set_active(name, ops)
         self._journal_clear()
 
         if run_hooks and (switching or ops):
@@ -404,7 +561,7 @@ class Store:
         return ops
 
     def _stop_profile_quickshells(self, prof: Profile, log: Callable[[str], None]) -> None:
-        roots = [os.path.realpath(prof.files_dir)] + [os.path.abspath(self.config / p) for p in prof.paths]
+        roots = [os.path.realpath(prof.files_dir)] + [os.path.abspath(self.dest(p)) for p in prof.paths]
 
         def inside(path: str) -> bool:
             return any(path == r or path.startswith(r + os.sep) for r in roots)
@@ -416,7 +573,31 @@ class Store:
                 _kill_quickshell(int(inst["pid"]))
 
     @staticmethod
-    def _enter_hooks(prof: Profile, log: Callable[[str], None]) -> None:
+    def _settings_file(prof: Profile, d: str) -> Path:
+        return prof.root / "settings" / (d.strip("/").replace("/", ".") + ".ini")
+
+    def _save_settings(self, prof: Profile, log: Callable[[str], None]) -> None:
+        for d in prof.settings:
+            out = _dconf(["dump", d])
+            if out is None:
+                return
+            f = self._settings_file(prof, d)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(out)
+            log(f"saved {d} settings for {prof.name!r}")
+
+    def _load_settings(self, prof: Profile, log: Callable[[str], None]) -> None:
+        for d in prof.settings:
+            f = self._settings_file(prof, d)
+            if not f.is_file():
+                continue  # never saved (e.g. first time in an imported profile): keep what's there
+            if _dconf(["reset", "-f", d]) is None:
+                return
+            _dconf(["load", d], input=f.read_text())
+            log(f"restored {d} settings for {prof.name!r}")
+
+    def _enter_hooks(self, prof: Profile, log: Callable[[str], None]) -> None:
+        self._load_settings(prof, log)
         if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
             log("hyprctl reload")
             _run_hook("hyprctl reload", wait=True, log=log)
@@ -531,7 +712,7 @@ class Store:
                     _apply(ops[i])
                 self._journal["done"] = i + 1
                 self._journal_write()
-            self._set_active(name)
+            self._set_active(name, ops if j["kind"] == "use" else None)
             self._journal_clear()
             if run_hooks:
                 self._enter_hooks(self.get(name), log)
@@ -565,9 +746,9 @@ class Store:
         prof = self.get(name)
         out = {}
         for p in prof.paths:
-            dest = self.config / p
+            dest = self.dest(p)
             if dest.is_symlink():
-                out[p] = "ok" if Path(os.readlink(dest)) == prof.files_dir / p else "wrong-link"
+                out[p] = "ok" if Path(os.readlink(dest)) == prof.stored(p) else "wrong-link"
             elif dest.exists():
                 out[p] = "replaced"
             else:
@@ -599,7 +780,10 @@ def source_warnings(src_root: Path, paths: list[str]) -> list[str]:
         if key.strip() != "path":
             continue
         sub = repo / val.strip()
-        inside = any(sub == src_root / p or (src_root / p) in sub.parents for p in paths)
+        srcs = [src_root / p for p in paths if not is_home_path(p)]
+        if src_root.name == ".config":
+            srcs += [src_root.parent / p[len(HOME_PREFIX):] for p in paths if is_home_path(p)]
+        inside = any(sub == q or q in sub.parents for q in srcs)
         if inside and (not sub.is_dir() or not any(sub.iterdir())):
             out.append(f"git submodule {val.strip()!r} is empty; run 'git submodule update --init' in {repo} "
                        "and import again, or this profile will be missing files")
@@ -615,6 +799,17 @@ def missing_packages(prof: Profile) -> list[str]:
         if r.returncode != 0:
             missing.append(pkg)
     return missing
+
+
+def _dconf(args: list[str], input: str | None = None) -> str | None:
+    """Run dconf; None when it's unavailable or disabled (DOTSWITCH_NO_DCONF=1, used by the tests)."""
+    if os.environ.get("DOTSWITCH_NO_DCONF", "") not in ("", "0") or not shutil.which("dconf"):
+        return None
+    try:
+        r = subprocess.run(["dconf", *args], input=input, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
 
 
 def _quickshell_instances() -> list[dict]:
@@ -664,6 +859,9 @@ def _is_applied(op: Op) -> bool:
         return os.path.lexists(op.backup_to) and not os.path.lexists(op.dest)
     if op.kind == "link":
         return _readlink(op.dest) == op.target
+    if op.kind == "restore":
+        assert op.backup_to is not None
+        return os.path.lexists(op.dest) and not os.path.lexists(op.backup_to)
     raise AssertionError(op.kind)
 
 
@@ -686,6 +884,12 @@ def _apply(op: Op) -> None:
         assert op.target is not None
         op.dest.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(op.target, op.dest)
+    elif op.kind == "restore":
+        assert op.backup_to is not None
+        if os.path.lexists(op.dest):
+            raise DotswitchError(f"won't restore over {op.dest}: something is already there")
+        op.dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(op.backup_to, op.dest)
     else:
         raise AssertionError(op.kind)
     _fsync_dir(op.dest.parent)
@@ -700,6 +904,9 @@ def _revert(op: Op) -> None:
         os.rename(op.backup_to, op.dest)
     elif op.kind == "link":
         op.dest.unlink()
+    elif op.kind == "restore":
+        assert op.backup_to is not None
+        os.rename(op.dest, op.backup_to)
     _fsync_dir(op.dest.parent)
 
 

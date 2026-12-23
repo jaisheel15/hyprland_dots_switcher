@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from pathlib import Path
 
 from .core import DotswitchError, Store, missing_packages, profile_warnings, source_warnings
+from . import deps, menu
+from .sources import clone, detect_layout, is_git_url
 
 
 def _meta(args) -> dict:
@@ -30,19 +33,45 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("adopt", help="turn your current ~/.config setup into the first profile")
     p.add_argument("name")
-    p.add_argument("paths", nargs="+", help="paths under ~/.config, e.g. hypr caelestia foot")
+    p.add_argument("paths", nargs="+",
+                   help="paths under ~/.config (e.g. hypr caelestia), or anywhere in home as '~/.local/state/x'")
     _add_meta_flags(p)
 
-    p = sub.add_parser("import", help="create a profile from another dir (e.g. a cloned repo's .config)")
+    p = sub.add_parser("import", help="create a profile from a git repo or a folder of dotfiles")
     p.add_argument("name")
-    p.add_argument("source", help="directory that contains the config dirs")
-    p.add_argument("paths", nargs="+")
+    p.add_argument("source", help="git URL, or a folder (a repo, a home-like folder, or a .config folder)")
+    p.add_argument("paths", nargs="*",
+                   help="what the profile owns: config dirs (e.g. hypr) or '~/...' paths. "
+                        "Default: everything detected in the source")
+    p.add_argument("--ref", help="git branch or tag to clone")
+    p.add_argument("--skip", action="append", metavar="PATH", default=[],
+                   help="leave a detected path out (repeatable), e.g. --skip fish --skip mpv")
+    p.add_argument("--detect-only", action="store_true", help="show what would be imported and stop")
+    p.add_argument("--home-source", metavar="DIR",
+                   help="the dots' home folder for '~/...' paths (default: parent of SOURCE if it is a .config dir)")
     _add_meta_flags(p)
 
     p = sub.add_parser("use", help="switch to a profile")
     p.add_argument("name")
     p.add_argument("--dry-run", "-n", action="store_true", help="show what would happen")
     p.add_argument("--no-hooks", action="store_true", help="don't run start/stop hooks or hyprctl reload")
+
+    sub.add_parser("menu", help="pick a profile in fuzzel/rofi/wofi/... and switch (for a keybind)")
+
+    p = sub.add_parser("undo", help="switch back to the profile you used before")
+    p.add_argument("--no-hooks", action="store_true", help="don't run start/stop hooks or hyprctl reload")
+
+    p = sub.add_parser("remove", help="remove a profile (it's moved into the backups folder)")
+    p.add_argument("name")
+
+    p = sub.add_parser("backups", help="list backups, or delete old ones")
+    p.add_argument("--prune", action="store_true", help="delete old backups (never ones still needed)")
+    p.add_argument("--keep", type=int, default=5, help="with --prune: how many to keep (default 5)")
+    p.add_argument("--dry-run", "-n", action="store_true", help="with --prune: only show what would go")
+
+    p = sub.add_parser("deps", help="show what a profile needs that isn't installed")
+    p.add_argument("name")
+    p.add_argument("--install", action="store_true", help="run the install command (paru/yay/pacman)")
 
     p = sub.add_parser("autostart", help="show a profile's session programs")
     p.add_argument("name")
@@ -62,6 +91,72 @@ def _print_autostart(store: Store, prof) -> None:
         print("could not read these (built with variables); add them to profile.toml by hand if needed:")
         for line in store.autostart_skipped:
             print(f"  {line}")
+
+
+def _import(store: Store, args) -> int:
+    store._check_name(args.name)
+    if args.name in store.list_profiles():
+        raise DotswitchError(f"profile {args.name!r} already exists")
+    if is_git_url(args.source):
+        where = store.root / "sources" / args.name
+        print(f"cloning {args.source} (shallow, with submodules)...", file=sys.stderr)
+        clone(args.source, where, args.ref)
+        root = where
+    else:
+        root = Path(args.source).expanduser()
+        if not root.is_dir():
+            raise DotswitchError(f"{root} is not a folder")
+
+    if args.home_source or (args.paths and not is_git_url(args.source)):
+        # Explicit paths in a local folder: the folder is the config root, as given.
+        layout = None
+        src = root
+        home_src = Path(args.home_source) if args.home_source else (root.parent if root.name == ".config" else None)
+    else:
+        layout = detect_layout(root)
+        src, home_src = layout.config_root, layout.home_root
+        print(f"config folder: {src}" + (f"\nhome folder:   {home_src}" if home_src else ""))
+        for n in layout.notes:
+            print(f"note: {n}", file=sys.stderr)
+
+    paths = args.paths or (layout.paths if layout else [])
+    if not paths:
+        raise DotswitchError("no paths given and none detected")
+    paths = [p for p in paths if p not in set(args.skip)]
+    print(f"paths ({len(paths)}): " + " ".join(repr(p) if " " in p else p for p in paths))
+    if args.detect_only:
+        return 0
+    for w in source_warnings(src, paths):
+        print(f"warning: {w}", file=sys.stderr)
+    meta = _meta(args)
+    meta["source"] = args.source if is_git_url(args.source) else str(root.resolve())
+    prof = store.import_profile(args.name, src, paths, home_src=home_src, **meta)
+    print(f"created profile {prof.name!r} with {len(prof.paths)} path(s)")
+    _print_autostart(store, prof)
+    for w in profile_warnings(prof):
+        print(f"warning: {w}", file=sys.stderr)
+    return 0
+
+
+def _menu(store: Store) -> int:
+    try:
+        name = menu.choose(store.list_profiles(), store.active())
+    except RuntimeError as e:
+        menu.notify("dotswitch", str(e), error=True)
+        raise DotswitchError(str(e)) from None
+    if not name or name == store.active():
+        return 0
+    lines: list[str] = []
+    menu.notify("dotswitch", f"switching to {name}...")
+    try:
+        store.use(name, log=lines.append)
+    except DotswitchError as e:
+        menu.notify("dotswitch: switch failed", str(e), error=True)
+        raise
+    d = deps.check(store.get(name))
+    menu.notify(f"switched to {name}", f"missing: {' '.join(d.missing_packages + d.missing_programs)}" if d else "")
+    print(f"switched to {name!r}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,26 +182,27 @@ def main(argv: list[str] | None = None) -> int:
             print(f"active: {store.active()}")
             for p, s in st.items():
                 print(f"  {s:10} {p}")
+            aside = store.displaced()
+            if aside:
+                print(f"{len(aside)} of your own path(s) are set aside; they come back when no profile owns them:")
+                for d, b in sorted(aside.items()):
+                    print(f"  {d}  (in {b})")
             return 0 if all(s == "ok" for s in st.values()) else 1
         elif args.cmd == "adopt":
             prof = store.adopt(args.name, args.paths, **_meta(args))
             print(f"adopted {len(prof.paths)} path(s) into profile {prof.name!r}; originals backed up in {store.backups_dir}")
             _print_autostart(store, prof)
         elif args.cmd == "import":
-            for w in source_warnings(Path(args.source), args.paths):
-                print(f"warning: {w}", file=sys.stderr)
-            prof = store.import_profile(args.name, args.source, args.paths, **_meta(args))
-            print(f"created profile {prof.name!r} with {len(prof.paths)} path(s)")
-            _print_autostart(store, prof)
-            for w in profile_warnings(prof):
-                print(f"warning: {w}", file=sys.stderr)
+            return _import(store, args)
         elif args.cmd == "use":
             store.require_no_journal()
             for w in profile_warnings(store.get(args.name)):
                 print(f"warning: {w}", file=sys.stderr)
-            missing = missing_packages(store.get(args.name))
-            if missing:
-                print(f"warning: missing packages: {' '.join(missing)}", file=sys.stderr)
+            d = deps.check(store.get(args.name))
+            if d:
+                need = d.missing_packages + [p for p in d.missing_programs if p not in d.missing_packages]
+                print(f"warning: {args.name!r} needs things that aren't installed: {' '.join(need)}. "
+                      f"See 'dotswitch deps {args.name}'", file=sys.stderr)
             ops = store.use(args.name, run_hooks=not args.no_hooks, dry_run=args.dry_run,
                             log=lambda s: print(s, file=sys.stderr))
             prefix = "would " if args.dry_run else ""
@@ -116,6 +212,52 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{args.name!r} is already active")
             elif not args.dry_run:
                 print(f"switched to {args.name!r}")
+        elif args.cmd == "menu":
+            return _menu(store)
+        elif args.cmd == "undo":
+            prev = store.previous()
+            if not prev:
+                raise DotswitchError("no previous profile to go back to")
+            args.name, args.dry_run = prev, False
+            ops = store.use(prev, run_hooks=not args.no_hooks, log=lambda s: print(s, file=sys.stderr))
+            print(f"switched back to {prev!r}" if ops else f"{prev!r} is already active")
+        elif args.cmd == "remove":
+            where = store.remove(args.name)
+            print(f"removed {args.name!r}; its files are in {where} if you want them back")
+        elif args.cmd == "backups":
+            if args.prune:
+                gone = store.prune_backups(args.keep, dry_run=args.dry_run)
+                for d in gone:
+                    print(("would delete " if args.dry_run else "deleted ") + str(d))
+                if not gone:
+                    print("nothing to delete")
+            else:
+                items = store.backups()
+                for d, size, needed in items:
+                    print(f"{size / 1e6:8.1f} MB  {d.name}" + ("  (holds your set-aside files: kept)" if needed else
+                                                                 "  (your setup before dotswitch: kept)"
+                                                                 if "-adopt-" in d.name else ""))
+                if not items:
+                    print("no backups")
+        elif args.cmd == "deps":
+            d = deps.check(store.get(args.name))
+            if not d:
+                print(f"{args.name!r}: everything it lists is installed")
+                return 0
+            if d.missing_packages:
+                print("packages listed in profile.toml but not installed: " + " ".join(d.missing_packages))
+            for prog in d.missing_programs:
+                pkg = d.package_for.get(prog)
+                print(f"program its autostart runs, not found: {prog}" + (f"  (package: {pkg})" if pkg else ""))
+            if d.unknown:
+                print("couldn't tell which package provides: " + " ".join(d.unknown)
+                      + " (run 'sudo pacman -Fy' once to let pacman look it up, or search the AUR)")
+            if d.to_install:
+                cmd = deps.install_command(d.to_install)
+                print("install with:\n  " + " ".join(cmd))
+                if args.install:
+                    return subprocess.call(cmd)
+            return 1
         elif args.cmd == "autostart":
             prof = store.redetect_autostart(args.name) if args.detect else store.get(args.name)
             _print_autostart(store, prof)

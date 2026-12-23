@@ -61,6 +61,9 @@ class FakeHome(unittest.TestCase):
         # Own runtime dir: quickshell/hyprctl lookups must never see the real session.
         (self.home / "run").mkdir(mode=0o700)
         os.environ["XDG_RUNTIME_DIR"] = str(self.home / "run")
+        # Never reach the real session bus: dconf writes there would change your real theme.
+        os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        os.environ["DOTSWITCH_NO_DCONF"] = "1"
 
         # A fake Caelestia-style setup, plus a dir we never manage.
         write(self.config / "hypr" / "hyprland.lua", "-- caelestia hypr\n")
@@ -295,7 +298,7 @@ class TestCLI(FakeHome):
         self.assertEqual(self.run_cli("status").returncode, 0)
         r = self.run_cli("use", "caelestia", "--no-hooks")
         if Path("/usr/bin/pacman").exists():
-            self.assertIn("missing packages: definitely-not-a-pkg", r.stderr)
+            self.assertIn("aren't installed: definitely-not-a-pkg", r.stderr)
         r = self.run_cli("use", "ghost")
         self.assertEqual(r.returncode, 1)
         self.assertIn("no such profile", r.stderr)
@@ -522,3 +525,289 @@ hl.exec_cmd("outside-the-start-block")
                                         f"{sys.executable} -m dotswitch use other; echo parent-survived"],
                            cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
         self.assertIn("parent-survived", r.stdout, r.stderr)
+
+
+class TestHomePaths(FakeHome):
+    def test_home_paths_switch_and_back(self):
+        write(self.home / ".local" / "state" / "caelestia" / "scheme.json", '{"mode": "dark"}\n')
+        write(self.home / ".local" / "bin" / "cae-tool", "#!/bin/sh\n")
+        other_home = self.other_src.parent
+        write(other_home / ".local" / "state" / "quickshell" / "states.json", "{}\n")
+        before = snapshot(self.home)
+
+        # Absolute paths (what the shell turns "~/x" into) are accepted too.
+        self.store.adopt("caelestia", ["hypr", "~/.local/state/caelestia", str(self.home / ".local/bin/cae-tool")])
+        self.assertEqual(self.store.get("caelestia").paths, ["hypr", "~/.local/state/caelestia", "~/.local/bin/cae-tool"])
+        self.assertTrue((self.home / ".local" / "state" / "caelestia").is_symlink())
+        self.assertEqual((self.home / ".local/state/caelestia/scheme.json").read_text(), '{"mode": "dark"}\n')
+
+        self.store.import_profile("other", self.other_src, ["hypr", "~/.local/state/quickshell"])
+        self.store.use("other", run_hooks=False)
+        self.assertFalse(os.path.lexists(self.home / ".local/state/caelestia"))
+        self.assertFalse(os.path.lexists(self.home / ".local/bin/cae-tool"))
+        self.assertTrue((self.home / ".local/state/quickshell/states.json").exists())
+        self.assertEqual(self.store.status(), {"hypr": "ok", "~/.local/state/quickshell": "ok"})
+
+        self.store.use("caelestia", run_hooks=False)
+        self.assertEqual((self.home / ".local/state/caelestia/scheme.json").read_text(), '{"mode": "dark"}\n')
+        self.assertFalse(os.path.lexists(self.home / ".local/state/quickshell"))
+        # Every file outside the store reads the same as before adopting (through the links).
+        for k, v in before.items():
+            if v[0] == "file" and not k.startswith(".local/share/dotswitch"):
+                self.assertEqual((self.home / k).read_bytes(), v[1], k)
+
+    def test_bad_home_paths(self):
+        for p in ("~/.config/hypr", "~/../etc", "~/", "/etc/passwd"):
+            with self.assertRaises(DotswitchError, msg=p):
+                self.store.adopt("x", [p])
+
+    def test_import_home_path_needs_home_source(self):
+        flat = self.home / "flat"
+        write(flat / "hypr" / "hyprland.lua", "--\n")
+        with self.assertRaises(DotswitchError):
+            self.store.import_profile("flat", flat, ["hypr", "~/.local/state/x"])
+
+
+class TestSources(FakeHome):
+    def make_repo(self, name: str, files: dict[str, str]) -> Path:
+        repo = self.home / "repos" / name
+        for rel, text in files.items():
+            write(repo / rel, text)
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "init"], check=True)
+        return repo
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-m", "dotswitch", *args], cwd=REPO,
+                              capture_output=True, text=True, env=os.environ.copy())
+
+    def test_layouts(self):
+        from dotswitch.sources import detect_layout
+        end4 = self.make_repo("end4", {
+            "README.md": "", "setup": "#!/bin/sh\n",
+            "dots/.config/hypr/hyprland.lua": "--\n", "dots/.config/quickshell/ii/shell.qml": "",
+            "dots/.config/starship.toml": "", "dots/.local/share/icons/ii.svg": "",
+            "dots/.local/state/quickshell/x.json": "{}", "dots/.zshrc.d/a": "",
+        })
+        L = detect_layout(end4)
+        self.assertEqual(L.config_root, end4 / "dots" / ".config")
+        self.assertEqual(L.home_root, end4 / "dots")
+        self.assertEqual(L.paths, ["hypr", "quickshell", "starship.toml", "~/.zshrc.d",
+                                   "~/.local/share/icons/ii.svg", "~/.local/state/quickshell"])
+        self.assertTrue(any("installer" in n for n in L.notes))
+
+        cae = self.make_repo("cae", {
+            "hypr/hyprland.lua": "--\n", "foot/foot.ini": "", "fish/config.fish": "",
+            "README.md": "", "install.fish": "", "LICENSE": "", "assets/x.png": "", ".github/w.yml": "",
+        })
+        L = detect_layout(cae)
+        self.assertEqual((L.config_root, L.home_root), (cae, None))
+        self.assertEqual(L.paths, ["fish", "foot", "hypr"])
+
+        jako = self.make_repo("jako", {"config/hypr/hyprland.conf": "", "config/waybar/config": ""})
+        L = detect_layout(jako)
+        self.assertEqual(L.paths, ["hypr", "waybar"])
+
+        with self.assertRaises(DotswitchError):
+            detect_layout(self.make_repo("nohypr", {"README.md": ""}))
+
+    def test_import_from_git_url(self):
+        repo = self.make_repo("end4", {
+            "dots/.config/hypr/hyprland.lua": 'hl.on("hyprland.start", function()\n    hl.exec_cmd("qs -c ii")\nend)\n',
+            "dots/.config/fish/config.fish": "", "dots/.config/kitty/kitty.conf": "",
+            "dots/.local/state/quickshell/x.json": "{}",
+        })
+        r = self.cli("import", "end4", f"file://{repo}", "--detect-only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("paths (4): fish hypr kitty ~/.local/state/quickshell", r.stdout)
+        self.assertEqual(self.store.list_profiles(), [])
+
+        r = self.cli("import", "end4", f"file://{repo}", "--skip", "fish")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prof = self.store.get("end4")
+        self.assertEqual(prof.paths, ["hypr", "kitty", "~/.local/state/quickshell"])
+        self.assertEqual(prof.autostart, ["qs -c ii"])
+        self.assertEqual(prof.source, f"file://{repo}")
+        self.assertTrue((prof.files_dir / "@home/.local/state/quickshell/x.json").exists())
+        # Nothing in the real home was touched by importing.
+        self.assertFalse(os.path.lexists(self.home / ".local" / "state" / "quickshell"))
+
+        self.store.adopt("caelestia", ["hypr"])
+        self.store.use("end4", run_hooks=False)
+        self.assertEqual(self.store.status(), {"hypr": "ok", "kitty": "ok", "~/.local/state/quickshell": "ok"})
+
+    def test_import_bad_git_url(self):
+        r = self.cli("import", "x", f"file://{self.home}/does-not-exist.git")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("git clone failed", r.stderr)
+        self.assertEqual(self.store.list_profiles(), [])
+
+
+class TestDisplaced(FakeHome):
+    def setUp(self):
+        super().setUp()
+        self.setup_two()  # caelestia: hypr caelestia foot / other: hypr waybar kitty
+        write(self.config / "kitty" / "kitty.conf", "my own kitty\n")  # yours, in no profile
+
+    def test_your_files_come_back(self):
+        self.store.use("other", run_hooks=False)
+        self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "font_size 11\n")
+        self.assertEqual(list(self.store.displaced()), [str(self.config / "kitty")])
+        self.store.use("caelestia", run_hooks=False)
+        self.assertFalse((self.config / "kitty").is_symlink())
+        self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "my own kitty\n")
+        self.assertEqual(self.store.displaced(), {})
+        # Round trip again: still fine, and edits you made meanwhile survive.
+        write(self.config / "kitty" / "kitty.conf", "my edited kitty\n")
+        self.store.use("other", run_hooks=False)
+        self.store.use("caelestia", run_hooks=False)
+        self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "my edited kitty\n")
+
+    def test_stays_aside_while_another_profile_owns_it(self):
+        self.store.import_profile("third", self.other_src, ["kitty"])
+        self.store.use("other", run_hooks=False)
+        self.store.use("third", run_hooks=False)
+        self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "font_size 11\n")
+        self.assertIn(str(self.config / "kitty"), self.store.displaced())
+        self.store.use("caelestia", run_hooks=False)
+        self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "my own kitty\n")
+
+    def test_crash_during_restore(self):
+        self.store.use("other", run_hooks=False)
+        env = os.environ.copy()
+        env["DOTSWITCH_NO_HOOKS"] = "1"
+        cli = lambda *a, crash=None: subprocess.run(
+            [sys.executable, "-m", "dotswitch", *a], cwd=REPO, capture_output=True, text=True,
+            env={**env, **({"DOTSWITCH_TEST_CRASH": crash} if crash else {})})
+        n = len(self.store.plan("caelestia"))
+        self.assertEqual(self.store.plan("caelestia")[-1].kind, "restore")
+        for point in [f"{i}:{w}" for i in range(n) for w in ("before", "after")]:
+            with self.subTest(point=point):
+                before = snapshot(self.config), self.store.displaced()  # backup folder changes each round
+                self.assertEqual(cli("use", "caelestia", crash=point).returncode, -9)
+                self.assertEqual(cli("recover").returncode, 0)
+                self.assertEqual((snapshot(self.config), self.store.displaced()), before)
+                self.assertEqual(cli("use", "caelestia", crash=point).returncode, -9)
+                self.assertEqual(cli("recover", "--finish").returncode, 0)
+                self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "my own kitty\n")
+                self.assertEqual(self.store.displaced(), {})
+                self.assertEqual(cli("use", "other").returncode, 0)
+
+
+class TestSettings(FakeHome):
+    def test_settings_saved_and_restored(self):
+        import dotswitch.core as core
+        db = {"/org/gnome/desktop/interface/": "[/]\ngtk-theme='caelestia-gtk'\n"}
+        calls = []
+
+        def fake_dconf(args, input=None):
+            calls.append(args[0])
+            d = args[-1]
+            if args[0] == "dump":
+                return db.get(d, "")
+            if args[0] == "reset":
+                db[d] = ""
+            if args[0] == "load":
+                db[d] = input
+            return ""
+
+        orig = core._dconf
+        core._dconf = fake_dconf
+        try:
+            self.setup_two()
+            self.store.use("other")  # first time in "other": nothing saved for it, theme left alone
+            self.assertIn("caelestia-gtk", db["/org/gnome/desktop/interface/"])
+            self.assertNotIn("load", calls)
+            db["/org/gnome/desktop/interface/"] = "[/]\ngtk-theme='other-gtk'\n"  # e.g. its theme tool ran
+            self.store.use("caelestia")
+            self.assertIn("caelestia-gtk", db["/org/gnome/desktop/interface/"])
+            self.store.use("other")
+            self.assertIn("other-gtk", db["/org/gnome/desktop/interface/"])
+        finally:
+            core._dconf = orig
+
+    def test_bad_settings_dir_rejected(self):
+        from dotswitch.core import validate_dconf_dir
+        for d in ("org/gnome", "/org/gnome", "/a b/", "/../"):
+            with self.assertRaises(DotswitchError, msg=d):
+                validate_dconf_dir(d)
+        self.assertEqual(validate_dconf_dir("/org/gnome/desktop/interface/"), "/org/gnome/desktop/interface/")
+
+
+class TestDeps(FakeHome):
+    def test_programs_from_autostart(self):
+        from dotswitch.core import Profile
+        from dotswitch.deps import autostart_programs, check
+        prof = Profile(name="x", root=self.home, paths=["hypr"], autostart=[
+            "sleep 1 && gammastep", "$HOME/.config/hypr/scripts/a.sh", "FOO=1 waybar -c x",
+            "wl-paste --watch bash -c 'cliphist store && qs ipc call x'", "/usr/lib/polkit-agent",
+            "dotswitch-test-missing-prog-xyz --flag",
+        ])
+        self.assertEqual(autostart_programs(prof),
+                         ["gammastep", "waybar", "wl-paste", "/usr/lib/polkit-agent", "dotswitch-test-missing-prog-xyz"])
+        d = check(Profile(name="y", root=self.home, paths=["hypr"], autostart=["sh -c true",
+                                                                              "dotswitch-test-missing-prog-xyz"]))
+        self.assertEqual(d.missing_programs, ["dotswitch-test-missing-prog-xyz"])
+        self.assertIn("dotswitch-test-missing-prog-xyz", d.unknown)
+
+
+class TestHousekeeping(FakeHome):
+    def test_undo(self):
+        self.setup_two()
+        self.assertIsNone(self.store.previous())
+        self.store.use("other", run_hooks=False)
+        self.assertEqual(self.store.previous(), "caelestia")
+        r = subprocess.run([sys.executable, "-m", "dotswitch", "undo", "--no-hooks"], cwd=REPO,
+                           capture_output=True, text=True, env=os.environ.copy())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store.active(), "caelestia")
+        self.assertEqual(self.store.previous(), "other")
+
+    def test_remove_moves_to_backups(self):
+        self.setup_two()
+        with self.assertRaises(DotswitchError):
+            self.store.remove("caelestia")  # active
+        where = self.store.remove("other")
+        self.assertEqual(self.store.list_profiles(), ["caelestia"])
+        self.assertTrue((where / "files" / "waybar" / "config.jsonc").exists())
+
+    def test_prune_keeps_needed_backups(self):
+        self.setup_two()
+        write(self.config / "kitty" / "kitty.conf", "mine\n")
+        self.store.use("other", run_hooks=False)  # sets your kitty aside (needed)
+        for _ in range(3):
+            self.store.use("caelestia", run_hooks=False)
+            self.store.use("other", run_hooks=False)
+        before = self.store.backups()
+        needed = [d for d, _, n in before if n]
+        self.assertEqual(len(needed), 1)
+        gone = self.store.prune_backups(keep=0)
+        left = [d for d, _, _ in self.store.backups()]
+        self.assertEqual([d for d in left if "-adopt-" not in d.name], needed)
+        self.assertEqual(len([d for d in left if "-adopt-" in d.name]), 1)  # pre-dotswitch originals kept
+        self.assertTrue(gone)
+        self.store.use("caelestia", run_hooks=False)
+        self.assertEqual((self.config / "kitty" / "kitty.conf").read_text(), "mine\n")
+
+
+class TestMenu(FakeHome):
+    def test_menu_switches_with_any_dmenu_picker(self):
+        self.setup_two()
+        picker = self.home / "picker.sh"
+        # A fake dmenu: records what it was shown, picks the line containing "other".
+        write(picker, f"#!/bin/sh\ntee {self.home}/shown.txt | grep other\n")
+        picker.chmod(0o755)
+        env = {**os.environ, "DOTSWITCH_MENU": str(picker), "DOTSWITCH_NO_HOOKS": "1", "PATH": "/usr/bin:/bin"}
+        r = subprocess.run([sys.executable, "-m", "dotswitch", "menu"], cwd=REPO, capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store.active(), "other")
+        self.assertEqual((self.home / "shown.txt").read_text(), "● caelestia\n   other\n")
+
+    def test_menu_cancel_does_nothing(self):
+        self.setup_two()
+        env = {**os.environ, "DOTSWITCH_MENU": "false", "DOTSWITCH_NO_HOOKS": "1"}
+        r = subprocess.run([sys.executable, "-m", "dotswitch", "menu"], cwd=REPO, capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store.active(), "caelestia")

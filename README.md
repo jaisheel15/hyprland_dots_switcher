@@ -1,35 +1,77 @@
 # dotswitch
 
-Switch between Hyprland dotfile setups (Caelestia, others) without losing anything.
+Switch between Hyprland dotfile setups (Caelestia, end-4, ML4W, ...) without losing anything.
 
-Each setup is a **profile** in `~/.local/share/dotswitch/profiles/<name>/`. When a profile is
-active, the folders it owns in `~/.config` are symlinks into it, so your edits are saved in the profile.
-Anything that's in the way gets moved to `~/.local/share/dotswitch/backups/`. Nothing is deleted.
-If a switch fails halfway, it rolls back.
+Each setup is a **profile** in `~/.local/share/dotswitch/profiles/<name>/`. When a profile is active, the paths it
+owns are symlinks into it, so your edits are saved in the profile. A switch also swaps the setup's startup programs
+and its GTK/icon/cursor theme settings, and every step can be recovered after a crash.
+
+## Install
 
 ```bash
-python -m dotswitch adopt caelestia hypr caelestia foot fuzzel --stop "caelestia shell -k" --start "caelestia shell -d"
-python -m dotswitch import other ~/src/otherdots/.config hypr waybar kitty --start waybar --stop "pkill -x waybar"
-python -m dotswitch use other --dry-run
-python -m dotswitch use other
-python -m dotswitch status
+scripts/install.sh            # puts the `dotswitch` command in ~/.local/bin (needs Python 3.11+)
+scripts/install.sh --uninstall
 ```
+
+## Use
+
+```bash
+# 1. Turn your current setup into a profile (originals are backed up first)
+dotswitch adopt caelestia hypr caelestia foot fuzzel ~/.local/state/caelestia --stop "caelestia shell -k"
+
+# 2. Add other dots straight from git: the layout and paths are detected, the installer is never run
+dotswitch import end4 https://github.com/end-4/dots-hyprland --detect-only   # look first
+dotswitch import end4 https://github.com/end-4/dots-hyprland --skip fish --skip mpv
+dotswitch deps end4               # what it needs that isn't installed, and the paru/pacman command
+dotswitch deps end4 --install
+
+# 3. Switch
+dotswitch use end4 --dry-run
+dotswitch use end4
+dotswitch undo                    # back to the previous profile
+dotswitch menu                    # pick in fuzzel/rofi/wofi/tofi/walker/bemenu (DOTSWITCH_MENU to override)
+```
+
+Bind the picker in each profile's Hyprland config, e.g. `hl.bind("SUPER + SHIFT + D", hl.dsp.exec_cmd("dotswitch menu"))`.
+
+Other commands: `list`, `current`, `status`, `autostart NAME [--detect]`, `remove NAME` (moves it to backups),
+`backups [--prune --keep N]`, `recover [--finish]`.
+
+### What a profile owns
+
+- Paths in `~/.config` (`hypr`, `quickshell`, `starship.toml`) and anywhere in home with `~/`
+  (`~/.local/state/caelestia`, `~/.local/share/icons/x`). `import` picks these from the repo layout
+  (`dots/.config` + `dots/.local`, a root `.config`, `config/`, or config folders at the repo root).
+- **Your own files are safe.** Anything in the way is moved to `~/.local/share/dotswitch/backups/` and comes back
+  automatically as soon as you switch to a profile that doesn't own that path. `status` lists what is set aside.
+  `backups --prune` never deletes those, nor your setup from before dotswitch.
+- **Theme settings**: the dconf folders in `settings` (default `/org/gnome/desktop/interface/`: GTK/icon/cursor theme,
+  colour scheme, fonts) are saved when you leave a profile and restored when you come back.
+
+### Crash safety
 
 If dotswitch is killed mid-switch (crash, power cut), the next command refuses to run and tells you to recover:
 
 ```bash
-python -m dotswitch recover           # undo the interrupted switch
-python -m dotswitch recover --finish  # or complete it
+dotswitch recover           # undo the interrupted switch
+dotswitch recover --finish  # or complete it
 ```
 
 Every step is an atomic rename/symlink/unlink, and a journal on disk records how far the switch got.
 
-Set `DOTSWITCH_NO_HOOKS=1` to skip start/stop hooks and `hyprctl reload`.
+Set `DOTSWITCH_NO_HOOKS=1` to skip start/stop hooks, autostart, theme settings and `hyprctl reload`.
+
+### Limits
+
+- Hyprland 0.5x only reads `hyprland.lua`: dots that only ship `hyprland.conf` won't work (dotswitch warns).
+- Installers are never run, so things they set up (Python venvs, systemd services, packages) are up to you;
+  `deps` covers packages and programs.
+- Programs started through D-Bus activation and env vars set with `hl.env(...)` stay until you log out.
 
 ## Testing (never touches your real ~/.config)
 
 ```bash
-python -m unittest -v          # fake HOME in /tmp
+python -m unittest -v          # fake HOME in /tmp, never your real session bus
 scripts/test-docker.sh         # same tests in an Arch container: no network, read-only, tmpfs HOME
 scripts/test-docker.sh --shell # explore inside the sandbox
 ```

@@ -14,7 +14,7 @@ if [[ "${1:-}" == "--rebuild" ]] || ! docker image inspect "$IMAGE" >/dev/null 2
 fi
 
 run=(docker run --rm --network none --read-only
-     --tmpfs /tmp --tmpfs /home/tester:uid=1000,gid=1000
+     --tmpfs /tmp:exec --tmpfs /home/tester:uid=1000,gid=1000
      -v "$PWD:/src:ro" -e HOME=/home/tester)
 
 if [[ "${1:-}" == "--shell" ]]; then
