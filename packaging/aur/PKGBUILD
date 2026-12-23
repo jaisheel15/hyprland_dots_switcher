@@ -13,7 +13,7 @@ optdepends=('hyprland: the compositor whose setups it switches'
             'libnotify: notifications from dotswitch menu'
             'fuzzel: picker for dotswitch menu (rofi, wofi, tofi, walker or bemenu also work)')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('021d7f1cfb5bed96d21a8a640f6a31a40c9192cde37efa62d6336dc009bcc51c')
+sha256sums=('39bf3f9a99f7bb7dbe1c7f92143446b941914e7da66bbd90d778cd3df658810a')
 
 build() {
   cd "hyprland_dots_switcher-$pkgver"
